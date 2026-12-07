@@ -1,5 +1,6 @@
 use super::*;
 use solidcore_record::brep::{Frame, Surface};
+use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 fn frame() -> Frame {
     Frame { origin: [1.0, -2.0, 0.5], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }
