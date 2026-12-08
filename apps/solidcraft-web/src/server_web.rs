@@ -323,10 +323,7 @@ pub fn show(files: &Rc<Files>, ctx: &egui::Context) {
                     solidcraft_ui_egui::tr!("web.server.new_folder"),
                     false,
                 );
-                if ui_kit::button(ui, solidcraft_ui_egui::tr!("web.server.new_folder"), ui_kit::Button::Small).clicked()
-                    && valid(&picker.folder)
-                    && !picker.folder.contains('/')
-                {
+                if ui_kit::button(ui, solidcraft_ui_egui::tr!("web.server.new_folder"), ui_kit::Button::Small).clicked() && valid(&picker.folder) {
                     let path = join(&picker.folder);
                     let files = files.clone();
                     let directory = directory.clone();
@@ -346,7 +343,7 @@ pub fn show(files: &Rc<Files>, ctx: &egui::Context) {
         if let Some(name) = &mut picker.save {
             ui.horizontal(|ui| {
                 ui_kit::cell_editor(ui, ui.make_persistent_id("server_save_name"), name, solidcraft_ui_egui::tr!("web.server.name"), false);
-                if ui_kit::button(ui, solidcraft_ui_egui::tr!("ui.save"), ui_kit::Button::Normal).clicked() && valid(name) && !name.contains('/') {
+                if ui_kit::button(ui, solidcraft_ui_egui::tr!("ui.save"), ui_kit::Button::Normal).clicked() && valid(name) {
                     let name = saved_name(name);
                     selected = if picker.place == 1 { Some(format!("{}{name}", crate::files::OPFS)) } else { super::engine_path(&join(&name)) };
                 }
