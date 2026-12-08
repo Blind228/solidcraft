@@ -600,34 +600,14 @@ impl PathScope {
     }
 
     fn check_path(&self, path: &str, new: bool) -> Result<()> {
-        let refused = || {
-            let roots: Vec<String> = self.roots.iter().chain(&self.design_roots).map(|r| r.display().to_string()).collect();
-            // A rejected folder is named by its supplied spelling and by its absolute one, so
-            // `exports` given relative also matches a request for `/work/exports/x.sc`.
-            let request = std::path::absolute(path).ok();
-            let names_root = |r: &RejectedRoot| {
-                std::path::Path::new(path).starts_with(&r.path)
-                    || matches!((&request, std::path::absolute(&r.path).ok()), (Some(q), Some(a)) if q.starts_with(&a))
-            };
-            if let Some(r) = self.rejected.iter().find(|r| names_root(r)) {
-                return Error::new(
-                    ErrorKind::PermissionDenied,
-                    format!(
-                        "{path}: outside the folders this agent may use ({}); the folder {} was named with `--allow-path` but {}, so it was left out",
-                        if roots.is_empty() { "none".into() } else { roots.join(", ") },
-                        r.path.display(),
-                        r.reason
-                    ),
-                );
-            }
-            Error::new(
-                ErrorKind::PermissionDenied,
-                format!(
-                    "{path}: outside the folders this agent may use ({}); allow another folder with `--allow-path DIR`",
-                    if roots.is_empty() { "none".into() } else { roots.join(", ") }
-                ),
-            )
-        };
+        let resolved = self.resolve_in_scope(path, new)?;
+        if self.contains(&resolved) { Ok(()) } else { Err(self.outside(path)) }
+    }
+
+    /// Resolve `path` the way [`Self::check`] does, without asking whether the result lies in the
+    /// scope. A missing folder inside the scope is still [`Self::missing_folder`]; anything else
+    /// that does not resolve is [`Self::outside`].
+    fn resolve_in_scope(&self, path: &str, new: bool) -> Result<std::path::PathBuf> {
         let windows = |why: &str| Error::new(ErrorKind::PermissionDenied, format!("{path}: not allowed for this agent: {why}"));
         // Judged from the text before any filesystem call: resolving a UNC path would already
         // make Windows connect out, and a device name opens the device.
@@ -641,23 +621,100 @@ impl PathScope {
         }
         touched();
         let resolved = match if new { resolve_new(std::path::Path::new(path)) } else { resolve(std::path::Path::new(path)) } {
-            Ok(r) => r,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Err(self.missing_folder(path).unwrap_or_else(refused)),
-            Err(_) => return Err(refused()),
+            Ok(resolved) => resolved,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Err(self.missing_folder(path).unwrap_or_else(|| self.outside(path))),
+            Err(_) => return Err(self.outside(path)),
         };
         // Judged again once resolved: a link or junction inside an allowed folder may lead to a
         // network share or a device even though the path given looked local.
         if cfg!(windows) && !local_drive_path(&resolved) {
             return Err(windows("only paths on a local drive"));
         }
-        if self.contains(&resolved) { Ok(()) } else { Err(refused()) }
+        Ok(resolved)
+    }
+
+    /// The refusal for a path outside the folders this agent may use.
+    fn outside(&self, path: &str) -> Error {
+        let roots: Vec<String> = self.roots.iter().chain(&self.design_roots).map(|r| r.display().to_string()).collect();
+        // A rejected folder is named by its supplied spelling and by its absolute one, so
+        // `exports` given relative also matches a request for `/work/exports/x.sc`.
+        let request = std::path::absolute(path).ok();
+        let names_root = |r: &RejectedRoot| {
+            std::path::Path::new(path).starts_with(&r.path)
+                || matches!((&request, std::path::absolute(&r.path).ok()), (Some(q), Some(a)) if q.starts_with(&a))
+        };
+        let listed = if roots.is_empty() { "none".to_string() } else { roots.join(", ") };
+        if let Some(r) = self.rejected.iter().find(|r| names_root(r)) {
+            return Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "{path}: outside the folders this agent may use ({listed}); the folder {} was named with `--allow-path` but {}, so it was left out",
+                    r.path.display(),
+                    r.reason
+                ),
+            );
+        }
+        Error::new(
+            ErrorKind::PermissionDenied,
+            format!("{path}: outside the folders this agent may use ({listed}); allow another folder with `--allow-path DIR`"),
+        )
     }
 
     /// Whether the resolved path `p` lies inside one of the folders.
     fn contains(&self, p: &std::path::Path) -> bool {
-        let visible = |rel: &std::path::Path| !rel.components().any(|c| hidden(c.as_os_str()));
-        let inside_design = || self.design_roots.iter().any(|r| p.strip_prefix(r).is_ok_and(visible));
-        self.roots.iter().any(|r| p.strip_prefix(r).is_ok_and(|rel| !self.roots_skip_hidden || visible(rel))) || inside_design()
+        self.in_explicit_root(p) || self.design_roots.iter().any(|r| p.strip_prefix(r).is_ok_and(rel_visible))
+    }
+
+    /// Whether `p` lies inside a folder named on purpose (`--allow-path`, the program's own
+    /// roots), not merely a design folder. Hidden names inside those folders count unless the
+    /// scope was built with [`PathScope::without_hidden`].
+    fn in_explicit_root(&self, p: &std::path::Path) -> bool {
+        self.roots.iter().any(|r| p.strip_prefix(r).is_ok_and(|rel| !self.roots_skip_hidden || rel_visible(rel)))
+    }
+
+    /// Refuse `path` unless its resolved form lies in an explicit root. A path that is in the
+    /// scope only as a design folder, and whose parent is actually missing, keeps the missing
+    /// folder error so nothing is created and the wording stays the one [`Self::check`] uses.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn require_explicit_root(&self, path: &str, resolved: &std::path::Path) -> Result<()> {
+        if self.in_explicit_root(resolved) {
+            return Ok(());
+        }
+        if self.contains(resolved) {
+            let given = std::path::PathBuf::from(path);
+            let parent = parent_or_dot(&given).to_path_buf();
+            if std::fs::symlink_metadata(&parent).is_err()
+                && let Some(error) = self.missing_folder(path)
+            {
+                return Err(error);
+            }
+        }
+        Err(self.outside(path))
+    }
+
+    /// The missing parents of `path`, when `path` lies in an explicit root. See
+    /// [`create_missing_parents`].
+    #[cfg(not(target_arch = "wasm32"))]
+    fn create_missing_parents(&self, path: &str) -> Result<bool> {
+        let resolved = self.resolve_in_scope(path, true)?;
+        self.require_explicit_root(path, &resolved)?;
+        // Make the folders on the resolved path. The path as given may still name a link that
+        // was swapped for one pointing outside between the check above and the mkdir.
+        let created = make_missing_dirs(parent_or_dot(&resolved))?;
+        let given = std::path::PathBuf::from(path);
+        let parent = parent_or_dot(&given).to_path_buf();
+        self.check(&parent.to_string_lossy())?;
+        Ok(created)
+    }
+
+    /// `path` as a folder, when it lies in an explicit root. See [`create_folder`].
+    #[cfg(not(target_arch = "wasm32"))]
+    fn create_folder(&self, path: &str) -> Result<bool> {
+        let resolved = self.resolve_in_scope(path, true)?;
+        self.require_explicit_root(path, &resolved)?;
+        let created = make_folder(&resolved)?;
+        self.check(path)?;
+        Ok(created)
     }
 
     /// The "folder does not exist" error for a path whose folder is missing, but only when the
@@ -688,6 +745,11 @@ impl PathScope {
             )
         })
     }
+}
+
+/// A component inside a root is visible when none of its names is hidden.
+fn rel_visible(rel: &std::path::Path) -> bool {
+    !rel.components().any(|c| hidden(c.as_os_str()))
 }
 
 /// Whether a resolved path is on a local drive (`C:\…` or `\\?\C:\…`) with no `:` or device
@@ -1067,6 +1129,92 @@ fn resolve_new(path: &std::path::Path) -> Result<std::path::PathBuf> {
     }
 }
 
+/// `path`'s parent, or `.` when it has none (a bare file name).
+#[cfg(not(target_arch = "wasm32"))]
+fn parent_or_dot(path: &std::path::Path) -> &std::path::Path {
+    path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."))
+}
+
+/// A directory that is not a symbolic link. `symlink_metadata` does not follow the last component,
+/// so a link to a directory is not one.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_real_dir(meta: &std::fs::Metadata) -> bool {
+    meta.is_dir() && !meta.file_type().is_symlink()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn not_a_directory(path: &std::path::Path) -> Error {
+    Error::new(ErrorKind::AlreadyExists, format!("{} exists and is not a directory", path.display()))
+}
+
+/// Create `dir` and any missing parents, one [`std::fs::create_dir`] at a time from the deepest
+/// existing ancestor. `AlreadyExists` is success only when that entry is a real directory.
+/// Nothing is created through a symbolic link: the link is refused instead.
+#[cfg(not(target_arch = "wasm32"))]
+fn make_missing_dirs(dir: &std::path::Path) -> Result<bool> {
+    let mut missing = Vec::new();
+    let mut at = dir.to_path_buf();
+    let anchor = loop {
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if is_real_dir(&meta) => break at,
+            Ok(_) => return Err(not_a_directory(&at)),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let Some(std::path::Component::Normal(name)) = at.components().next_back() else {
+                    return Err(error);
+                };
+                let name = name.to_os_string();
+                let Some(parent) = at.parent() else { return Err(error) };
+                if parent == at {
+                    return Err(error);
+                }
+                missing.push(name);
+                at = if parent.as_os_str().is_empty() { std::path::PathBuf::from(".") } else { parent.to_path_buf() };
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let mut current = anchor;
+    let mut created = false;
+    for name in missing.iter().rev() {
+        current.push(name);
+        if create_one_dir(&current)? {
+            created = true;
+        }
+    }
+    Ok(created)
+}
+
+/// `std::fs::create_dir` with the default mode (no explicit permissions, so a parent's default
+/// ACL is inherited). `Ok(false)` when `path` was already a real directory.
+#[cfg(not(target_arch = "wasm32"))]
+fn create_one_dir(path: &std::path::Path) -> Result<bool> {
+    let created = match std::fs::create_dir(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error),
+    };
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if is_real_dir(&meta) => Ok(created),
+        Ok(_) => Err(not_a_directory(path)),
+        Err(error) => Err(error),
+    }
+}
+
+/// Create `path` as a real directory, including missing parents. `Ok(false)` when it already was one.
+#[cfg(not(target_arch = "wasm32"))]
+fn make_folder(path: &std::path::Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if is_real_dir(&meta) => return Ok(false),
+        Ok(_) => return Err(not_a_directory(path)),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        make_missing_dirs(parent)?;
+    }
+    create_one_dir(path)
+}
+
 /// Run `f` with file access confined to `scope` on this thread (`None`: unconfined).
 pub fn scoped<T>(scope: Option<PathScope>, f: impl FnOnce() -> T) -> T {
     struct Restore(Option<PathScope>);
@@ -1153,6 +1301,56 @@ pub fn check_new(path: &str) -> Result<()> {
         return Ok(());
     }
     SCOPE.with(|s| s.borrow().as_ref().map_or(Ok(()), |scope| scope.check_new(path)))
+}
+
+/// Create the missing parent folders of `path` when an agent's scope is active and the
+/// destination, judged as a new path ([`check_new`]), lies in one of that scope's own folders
+/// (those named with `--allow-path`, or chosen by the program) and not only in a design folder.
+///
+/// Each missing folder is made with [`std::fs::create_dir`] (the platform's default mode, so a
+/// parent's default ACL is inherited) and must be a real directory, not a link. Afterward the
+/// parent is checked again, so a link swapped to somewhere outside the scope is still refused.
+/// `Ok(false)` when there is nothing to make: no scope is active, this is the browser, or the
+/// parents are already there. A path the scope would refuse is refused the same way, and nothing
+/// is created.
+pub fn create_missing_parents(path: &str) -> Result<bool> {
+    if cfg!(target_arch = "wasm32") {
+        let _ = path;
+        Ok(false)
+    } else {
+        // `cfg!` is constant per target, but both arms are type-checked, so each target keeps a value.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(scope) = current_scope() else {
+                return Ok(false);
+            };
+            scope.create_missing_parents(path)
+        }
+        #[cfg(target_arch = "wasm32")]
+        Ok(false)
+    }
+}
+
+/// Create the folder `path`, and any missing folders above it. `Ok(false)` when `path` is already
+/// a real directory. A file or a symbolic link at `path` is an error. Under an agent's scope the
+/// folder must lie in one of the scope's own folders, on the same terms as
+/// [`create_missing_parents`]; with no scope, the folder the caller named is created. In the
+/// browser there is no disk.
+pub fn create_folder(path: &str) -> Result<bool> {
+    if cfg!(target_arch = "wasm32") {
+        let _ = path;
+        Err(Error::new(ErrorKind::Unsupported, "a folder cannot be created in the browser: there is no disk"))
+    } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(scope) = current_scope() else {
+                return make_folder(std::path::Path::new(path));
+            };
+            scope.create_folder(path)
+        }
+        #[cfg(target_arch = "wasm32")]
+        Err(Error::new(ErrorKind::Unsupported, "a folder cannot be created in the browser: there is no disk"))
+    }
 }
 
 /// The start of a path that names a file in one of a plugin's granted folders by the grant's
@@ -1666,6 +1864,111 @@ mod tests {
             std::fs::remove_dir_all(outside).unwrap();
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Missing parents of a destination are created only while an agent's scope is active and the
+    /// destination lies in a folder named on purpose. A design folder, a path outside, a `..`
+    /// escape, a link that leads out and a dangling link create nothing. With no scope the helper
+    /// is a no-op; [`super::create_folder`] still makes the folder the caller named.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn missing_parents_are_created_only_inside_an_explicit_root() {
+        let base = super::temp_dir().join(format!("solidcraft-vfs-parents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, out, design) = (base.join("root"), base.join("out"), base.join("design"));
+        for dir in [&root, &out, &design] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let s = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+        let dest = s(root.join("a/b/x.sc"));
+        assert!(!super::create_missing_parents(&dest).unwrap(), "no scope: nothing is created");
+        assert!(!root.join("a").exists());
+
+        let scope = super::PathScope::new([root.clone()]);
+        assert!(scope.check(&dest).is_err(), "check still does not create the folder");
+        assert!(!root.join("a").exists());
+        super::scoped(Some(scope), || {
+            assert!(super::create_missing_parents(&dest).unwrap());
+            assert!(root.join("a/b").is_dir());
+            assert!(!root.join("a/b/x.sc").exists(), "the destination file is not created");
+            assert!(!std::fs::symlink_metadata(root.join("a")).unwrap().file_type().is_symlink());
+            assert!(!super::create_missing_parents(&dest).unwrap(), "the parents are already there");
+
+            let outside = s(out.join("n/x.sc"));
+            let err = super::create_missing_parents(&outside).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+            assert!(err.to_string().contains("outside the folders this agent may use"), "{err}");
+            assert!(!out.join("n").exists());
+
+            let escape = s(root.join("missing/../../out/x.sc"));
+            assert!(super::create_missing_parents(&escape).is_err());
+            assert!(!root.join("missing").exists());
+            assert!(!out.join("x.sc").exists());
+
+            std::fs::write(root.join("blocked"), b"x").unwrap();
+            assert!(super::create_missing_parents(&s(root.join("blocked/deeper/x.sc"))).is_err());
+            assert!(root.join("blocked").is_file(), "a file is not replaced by a folder");
+
+            let folder = s(root.join("c/d"));
+            assert!(super::create_folder(&folder).unwrap());
+            assert!(root.join("c/d").is_dir());
+            assert!(!super::create_folder(&folder).unwrap());
+            std::fs::write(root.join("c/file"), b"x").unwrap();
+            let err = super::create_folder(&s(root.join("c/file"))).unwrap_err();
+            assert!(err.to_string().contains("not a directory"), "{err}");
+            assert!(root.join("c/file").is_file());
+        });
+
+        let design_scope = super::PathScope::new([]).with_design_folder(&design);
+        assert!(design_scope.roots().is_empty() && !design_scope.design_roots().is_empty(), "{design_scope:?}");
+        super::scoped(Some(design_scope), || {
+            let nested = s(design.join("sub/x.sc"));
+            let err = super::create_missing_parents(&nested).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+            assert!(err.to_string().contains("its folder does not exist"), "{err}");
+            assert!(super::create_folder(&s(design.join("made"))).is_err());
+        });
+        assert!(!design.join("sub").exists());
+        assert!(!design.join("made").exists());
+
+        let hidden = s(root.join(".secret/x.sc"));
+        super::scoped(Some(super::PathScope::new([root.clone()])), || {
+            assert!(super::create_missing_parents(&hidden).unwrap());
+        });
+        assert!(root.join(".secret").is_dir());
+        let _ = std::fs::remove_dir_all(root.join(".secret"));
+        super::scoped(Some(super::PathScope::new([root.clone()]).without_hidden()), || {
+            let err = super::create_missing_parents(&hidden).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        });
+        assert!(!root.join(".secret").exists());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&out, root.join("link")).unwrap();
+            std::os::unix::fs::symlink(root.join("absent"), root.join("dangling")).unwrap();
+            super::scoped(Some(super::PathScope::new([root.clone()])), || {
+                let through = s(root.join("link/sub/x.sc"));
+                let err = super::create_missing_parents(&through).unwrap_err();
+                assert!(err.to_string().contains("outside the folders this agent may use"), "{err}");
+                let dangling = s(root.join("dangling/sub/x.sc"));
+                let err = super::create_missing_parents(&dangling).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+                assert!(super::create_folder(&s(root.join("link/made"))).is_err());
+                assert!(super::create_folder(&s(root.join("dangling"))).is_err());
+            });
+            assert!(!out.join("sub").exists());
+            assert!(!out.join("made").exists());
+            assert!(!root.join("absent").exists());
+            assert!(std::fs::symlink_metadata(root.join("dangling")).unwrap().file_type().is_symlink());
+        }
+
+        assert!(super::current_scope().is_none());
+        let plain = s(base.join("plain/nested"));
+        assert!(super::create_folder(&plain).unwrap());
+        assert!(base.join("plain/nested").is_dir());
+        assert!(!super::create_folder(&plain).unwrap());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Folders an agent opened or saved a design in (#7181) count as the open design's folder
