@@ -1,0 +1,30 @@
+# syntax=docker/dockerfile:1
+# Headless SolidCraft MCP server (Streamable HTTP) behind a small nginx forwarder.
+#
+# The CLI keeps its loopback-only bind and its Host/Origin checks: it listens on
+# 127.0.0.1:8765 inside the container, and nginx on :8090 forwards /mcp to it with the
+# Host header set to the loopback address and the Origin header dropped. The bearer
+# token is still checked by the CLI on every request.
+#
+#   docker build -f packaging/docker/Dockerfile.mcp -t solidcraft-mcp:server-folder-prototype .
+ARG RUST_VERSION=1.99.1
+
+FROM rust:${RUST_VERSION}-slim-bookworm AS build
+WORKDIR /src
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    cargo build --locked --release -p solidcraft-cli \
+ && strip --strip-debug -o /solidcraft-cli target/release/solidcraft-cli
+
+# Debian-based (glibc) nginx image: the CLI links only libc, libm and libgcc_s.
+FROM nginxinc/nginx-unprivileged:1.29
+COPY --from=build /solidcraft-cli /usr/local/bin/solidcraft-cli
+COPY --chmod=0755 packaging/docker/30-solidcraft-mcp.sh /docker-entrypoint.d/30-solidcraft-mcp.sh
+COPY packaging/docker/mcp-nginx.conf /etc/nginx/conf.d/default.conf
+# The root filesystem can be read-only: the CLI's home and nginx's temp files live in /tmp.
+ENV HOME=/tmp/solidcraft-home \
+    SOLIDCRAFT_MCP_TOKEN_FILE=/run/secrets/solidcraft-mcp-token \
+    SOLIDCRAFT_MCP_ALLOW_PATH=/designs
+EXPOSE 8090
