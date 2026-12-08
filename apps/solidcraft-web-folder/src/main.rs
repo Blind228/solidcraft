@@ -51,7 +51,46 @@ fn resolve(root: &Path, name: &str) -> io::Result<PathBuf> {
 }
 
 fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir() && !meta.file_type().is_symlink())
+}
+
+/// One `create_dir` per missing ancestor, default mode, so a new folder inherits the parent's
+/// default ACL. Each existing or created component is checked again: a symlink or a file stops
+/// the request and nothing past it is created.
+fn ensure_parents(root: &Path, name: &str) -> io::Result<()> {
+    let parts: Vec<&str> = name.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.len() < 2 {
+        return Ok(());
+    }
+    let mut built = String::new();
+    for part in &parts[..parts.len() - 1] {
+        if !built.is_empty() {
+            built.push('/');
+        }
+        built.push_str(part);
+        let path = resolve(root, &built)?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(io::Error::other("symlinks are not served")),
+            Ok(meta) if meta.file_type().is_dir() => continue,
+            Ok(_) => return Err(io::Error::other("not a directory")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        match fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let path = resolve(root, &built)?;
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::other("symlinks are not served"));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(io::Error::other("not a directory"));
+        }
+    }
+    Ok(())
 }
 
 fn empty(code: u16) -> io::Result<Reply> {
@@ -111,6 +150,7 @@ fn handle(root: &Path, method: &str, uri: &str, headers: &[(String, String)], bo
             if stale || exists {
                 return empty(412);
             }
+            ensure_parents(root, &name)?;
             // A sibling temporary file keeps the replacement atomic, including on a NAS mount.
             let temp = path.with_file_name(format!(
                 ".solidcraft-write-{}-{}",
@@ -128,6 +168,8 @@ fn handle(root: &Path, method: &str, uri: &str, headers: &[(String, String)], bo
             Ok((if previous.is_some() { 204 } else { 201 }, etag(body), Vec::new()))
         }
         "MKCOL" if !name.is_empty() => {
+            ensure_parents(root, &name)?;
+            // The final folder is still a single create: an existing directory or file is an error.
             fs::create_dir(&path)?;
             empty(201)
         }
@@ -303,6 +345,52 @@ mod tests {
         let listed = String::from_utf8(call(&root, "GET", "/designs/", &[], b"").2).unwrap();
         assert!(listed.contains("kept.sc"), "{listed}");
         assert!(!listed.contains("link.sc"), "{listed}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nested_put_and_mkcol_create_missing_parents() {
+        let root = root();
+        let (created, _, _) = call(&root, "PUT", "/designs/Deep/er/test.sc", &[], b"nested");
+        assert_eq!(created, 201);
+        assert_eq!(fs::read(root.join("Deep/er/test.sc")).unwrap(), b"nested");
+        assert!(fs::symlink_metadata(root.join("Deep")).unwrap().file_type().is_dir());
+        assert!(fs::symlink_metadata(root.join("Deep/er")).unwrap().file_type().is_dir());
+        assert_eq!(call(&root, "GET", "/designs/Deep/er/test.sc", &[], b"").2, b"nested");
+        let listed = String::from_utf8(call(&root, "GET", "/designs/Deep/er/", &[], b"").2).unwrap();
+        assert!(listed.contains("test.sc"), "{listed}");
+        let parent = String::from_utf8(call(&root, "GET", "/designs/Deep/", &[], b"").2).unwrap();
+        assert!(parent.contains("\"er\""), "{parent}");
+
+        assert_eq!(call(&root, "MKCOL", "/designs/a/b/c", &[], b"").0, 201);
+        assert!(root.join("a/b/c").is_dir());
+        assert_eq!(call(&root, "MKCOL", "/designs/a/b/c", &[], b"").0, 409);
+        fs::write(root.join("a/b/file"), b"x").unwrap();
+        assert_eq!(call(&root, "MKCOL", "/designs/a/b/file", &[], b"").0, 409);
+        assert_eq!(fs::read(root.join("a/b/file")).unwrap(), b"x");
+
+        for uri in ["/designs/../outside.sc", "/designs/Deep/../../outside.sc", "/designs/%2e%2e/x", "/designs/a%2Fx"] {
+            assert_eq!(call(&root, "PUT", uri, &[], b"nope").0, 400, "{uri}");
+            assert_eq!(call(&root, "MKCOL", uri, &[], b"").0, 400, "{uri}");
+        }
+        assert!(!root.join("outside.sc").exists());
+
+        #[cfg(unix)]
+        {
+            let external = std::env::temp_dir().join(format!(
+                "solidcraft-folder-out-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+            ));
+            fs::create_dir(&external).unwrap();
+            std::os::unix::fs::symlink(&external, root.join("linked")).unwrap();
+            assert_eq!(call(&root, "PUT", "/designs/linked/nested/x.sc", &[], b"escape").0, 409);
+            assert_eq!(call(&root, "MKCOL", "/designs/linked/made", &[], b"").0, 409);
+            assert!(!external.join("nested").exists());
+            assert!(!external.join("x.sc").exists());
+            assert!(!external.join("made").exists());
+            let _ = fs::remove_dir_all(&external);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
