@@ -84,4 +84,12 @@ for encoded in '%2e%2e/x' '%252e%252e/x' 'a%2Fx' 'a%5Cx'; do
   code="$(curl -s -o /dev/null -w '%{http_code}' --path-as-is "$BASE/designs/$encoded")"
   [ "$code" = 400 ] || fail "traversal $encoded answered $code, not 400"
 done
+# A nested save creates the missing folders itself.
+curl -fs -X PUT -H 'If-None-Match: *' --data-binary 'deep design' "$BASE/designs/Deep/er/test.sc" >/dev/null || fail "nested PUT failed"
+[ "$(curl -fs "$BASE/designs/Deep/er/test.sc")" = 'deep design' ] || fail "nested GET differs from PUT"
+curl -fs "$BASE/designs/Deep/er/" | grep -q 'test.sc' || fail "nested listing omits design"
+curl -fs "$BASE/designs/Deep/" | grep -q '"er"' || fail "nested listing omits folder"
+curl -fs -X DELETE "$BASE/designs/Deep/er/test.sc" >/dev/null || fail "nested DELETE failed"
+curl -fs -X DELETE "$BASE/designs/Deep/er/" >/dev/null || fail "nested folder DELETE failed"
+curl -fs -X DELETE "$BASE/designs/Deep/" >/dev/null || fail "nested parent DELETE failed"
 echo "server folder smoke test passed"
