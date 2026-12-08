@@ -322,6 +322,30 @@ pub struct SaveAllResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Create a folder, and any missing folders above it. Under an agent's scope the folder must lie
+/// in a folder named with `--allow-path`, not only the open design's folder. Not an undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = path_required)]
+pub struct NewFolderParams {
+    // Optional in the type and required in the schema (`path_required`).
+    /// The folder to create: text, not blank, under 4096 bytes.
+    #[serde(default, deserialize_with = "save_as_path", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "save_as_path_schema")]
+    pub path: Option<String>,
+}
+
+/// What `file.new_folder` returns.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct NewFolderResult {
+    /// The folder asked for.
+    pub path: String,
+    /// False when that folder was already a real directory.
+    pub created: bool,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 #[cfg(test)]
 #[path = "save_tests.rs"]
 mod tests;

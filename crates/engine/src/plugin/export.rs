@@ -73,7 +73,13 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
         return Err(HostError::InvalidInput { field: "path".into(), reason: "choose a named, visible file".into() }.into());
     }
     // The caller's file scope decides where the file may go; the plugin itself reaches no file.
-    solidcraft_io::vfs::check(path).map_err(|e| HostError::PermissionDenied { permission: e.to_string() })?;
+    // A missing folder is created after the plugin has produced the bytes, and only inside an
+    // explicit allow-path root.
+    match solidcraft_io::vfs::check(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(HostError::PermissionDenied { permission: error.to_string() }.into()),
+    }
     let package = checked_package(session, exporter)?;
     let runtime = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
     let declared = runtime.entries.iter().find(|entry| entry.name == exporter.entry).ok_or_else(|| error("unknown entry"))?;
@@ -138,6 +144,8 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
         if solidcraft_doc::progress::cancelled() {
             return Err(HostError::Cancelled.into());
         }
+        solidcraft_io::vfs::create_missing_parents(path).map_err(|e| HostError::PermissionDenied { permission: e.to_string() })?;
+        solidcraft_io::vfs::check(path).map_err(|e| HostError::PermissionDenied { permission: e.to_string() })?;
         let files = if exporter.output == ExportOutput::Files {
             write_archive(path, &bytes, overwrite)?
         } else {

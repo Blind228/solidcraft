@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.file.new_folder": "New Folder"
+  },
+  "ar": {
+    "cmd.file.new_folder": "مجلد جديد"
+  },
+  "de": {
+    "cmd.file.new_folder": "Neuer Ordner"
+  },
+  "he": {
+    "cmd.file.new_folder": "תיקייה חדשה"
+  },
+  "ja": {
+    "cmd.file.new_folder": "新しいフォルダー"
+  },
+  "ko": {
+    "cmd.file.new_folder": "새 폴더"
+  },
+  "vi": {
+    "cmd.file.new_folder": "Thư mục mới"
+  },
+  "zh": {
+    "cmd.file.new_folder": "新建文件夹"
+  }
+}

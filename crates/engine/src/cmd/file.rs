@@ -36,7 +36,8 @@ use crate::schema::insert_mesh::{InsertMeshParams, MeshInserted};
 use crate::schema::insert_step::{InsertStepParams, StepImportHeader, StepInserted, SurfaceBody};
 use crate::schema::new_design::{NewDesignParams, NewDesignResult};
 use crate::schema::save::{
-    PackageParams, PackageResult, SaveAllParams, SaveAllResult, SaveAllSkipped, SaveAsParams, SaveParams, SaveResult, SignedSave,
+    NewFolderParams, NewFolderResult, PackageParams, PackageResult, SaveAllParams, SaveAllResult, SaveAllSkipped, SaveAsParams, SaveParams,
+    SaveResult, SignedSave,
 };
 use crate::schema::save_mesh::{SaveMeshResult, SlicerDelivery};
 use crate::schema::slicers::{SlicerInfo, SlicersParams, SlicersResult};
@@ -196,6 +197,16 @@ pub static COMMANDS: &[CommandSpec] = &[
             "format?: container|json (default: json for .json, otherwise container); compression?: fast|compact (default: compact); ",
             "keep_history?: bool (default true; false: the bodies only, with no timeline, each exact B-rep or, named in as_mesh?: [body names], a mesh; quality?/chord? as the mesh exports take them) ",
             "→ path, bytes, brought_in, not_included, notices, breps?, meshes?, left_out?, warnings",
+        )),
+    CommandSpec::new("file.new_folder", "New Folder", crate::checked!("file.new_folder", new_folder))
+        .any_part()
+        .doc_only()
+        .noundo()
+        .contract(&NEW_FOLDER_CONTRACT)
+        .output(output_schema_for::<NewFolderResult>)
+        .params(concat!(
+            "path (a folder; missing folders above it are created; under an agent's scope the folder must lie inside a folder named with --allow-path, not only the open design's folder) ",
+            "→ {path, created} (created is false when the folder was already there)",
         )),
     CommandSpec::new("file.save_all", "Save All", crate::checked!("file.save_all", save_all)).any_part()
         .icon("save")
@@ -497,6 +508,7 @@ const EXPORT_CONTRACT: crate::schema::TypedContract<crate::schema::file::ExportP
 const SAVE_CONTRACT: TypedContract<SaveParams> = TypedContract::new();
 const SAVE_AS_CONTRACT: TypedContract<SaveAsParams> = TypedContract::new();
 const PACKAGE_CONTRACT: TypedContract<PackageParams> = TypedContract::new();
+const NEW_FOLDER_CONTRACT: TypedContract<NewFolderParams> = TypedContract::new();
 const SAVE_ALL_CONTRACT: TypedContract<SaveAllParams> = TypedContract::new();
 const VERIFY_CONTRACT: TypedContract<VerifyParams> = TypedContract::new();
 const GPG_KEYS_CONTRACT: TypedContract<GpgKeysParams> = TypedContract::new();
@@ -2936,8 +2948,13 @@ fn write(
     sign: bool,
     signing_key: Option<&str>,
 ) -> Result<Value> {
-    // A path outside the agent's folders says so first, whatever its name.
-    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(e.to_string()))?;
+    // A path outside the agent's folders says so first, whatever its name. A missing folder
+    // inside the scope is not created until the refusals below have passed.
+    let missing_parents = match solidcraft_io::vfs::check(path) {
+        Ok(()) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(EngineError::Other(e.to_string())),
+    };
     if s.forms_prototype.is_some() {
         return Err(bad(cmd, "finish or cancel the active Form before saving the design"));
     }
@@ -2963,6 +2980,11 @@ fn write(
     if s.path.as_deref() != Some(path) && !s.doc.links.is_empty() {
         let paths = s.doc.links.values().map(|link| super::design_link::rebase(&link.path, s.path.as_deref(), path)).collect();
         super::design_link::check_written_component_cycles(path, paths, None)?;
+    }
+    if missing_parents {
+        // Only an explicit allow-path root (not a design folder, and not an unconfined save).
+        solidcraft_io::vfs::create_missing_parents(path).map_err(|e| EngineError::Other(e.to_string()))?;
+        solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(e.to_string()))?;
     }
     // Saving an unnamed or borrowed-named design to a new file names it after that file
     // (not an undoable edit); a name the user chose is kept (#4907).
@@ -3981,6 +4003,15 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// Create the folder `path`, and any missing folders above it. `created` is false when that
+/// folder was already a real directory. Under an agent's scope it must lie in a folder named
+/// with `--allow-path`. In the browser there is no disk.
+fn new_folder(_s: &mut Session, p: &Value) -> Result<Value> {
+    let path = path_arg(p, "file.new_folder")?.to_string();
+    let created = solidcraft_io::vfs::create_folder(&path).map_err(|e| EngineError::Other(e.to_string()))?;
+    serde_json::to_value(NewFolderResult { path, created, param_warnings: Vec::new() }).map_err(|e| bad("file.new_folder", e.to_string()))
+}
+
 /// `file.package` (#23178): the design with every link broken
 /// ([`super::component_link::unlinked`]), written to a new file without the rebuild cache. The
 /// session's own design and file stay as they are.
@@ -4264,11 +4295,51 @@ fn write_export_reply(
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
+/// A path an export may write. A missing folder is allowed: [`ensure_export_parents`] creates it
+/// under an explicit allow-path root just before the write. Anything else the scope refuses is
+/// refused now.
+fn export_path_allowed(path: &str) -> Result<()> {
+    match solidcraft_io::vfs::check(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(EngineError::Other(format!("{path}: {error}"))),
+        _ => Ok(()),
+    }
+}
+
+/// Create missing parents of an export destination when an agent's scope allows it
+/// ([`solidcraft_io::vfs::create_missing_parents`]). With no scope this does nothing, so an
+/// unconfined export into a missing folder still fails at the write.
+fn ensure_export_parents(path: &str) -> Result<()> {
+    match solidcraft_io::vfs::check(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            solidcraft_io::vfs::create_missing_parents(path).map_err(|error| EngineError::Other(format!("{path}: {error}")))?;
+            solidcraft_io::vfs::check(path).map_err(|error| EngineError::Other(format!("{path}: {error}")))
+        }
+        Err(error) => Err(EngineError::Other(format!("{path}: {error}"))),
+    }
+}
+
+/// Every path is inside the scope (a missing folder is not a refusal yet) before any of them is created.
+fn allow_export_targets(targets: &[(String, &[u8])]) -> Result<()> {
+    for (path, _) in targets {
+        export_path_allowed(path)?;
+    }
+    Ok(())
+}
+
+fn ensure_export_targets(targets: &[(String, &[u8])]) -> Result<()> {
+    for (path, _) in targets {
+        ensure_export_parents(path)?;
+    }
+    Ok(())
+}
+
 /// A cancelled mesh worker may have produced only some bodies. Check before replacing the file.
 fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
     if solidcraft_doc::progress::cancelled() {
         return Err(EngineError::Cancelled("export".into()));
     }
+    ensure_export_parents(path)?;
     solidcraft_io::vfs::write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
 
@@ -4610,10 +4681,11 @@ fn stl_solids(p: &Value, cmd: &str, format: Format) -> Result<bool> {
 /// each B-rep face, from the same mesh as the plain STL export. With `lay` each body with a print
 /// face is laid on it, as [`write_laid`] does.
 fn export_face_solids(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io::MeshQuality, lay: bool) -> Result<Value> {
-    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    export_path_allowed(path)?;
     let mut state = s.doc.painted(&*s.world_state()?);
     let laid = if lay { print_face::lay_on_print_faces(s, &mut state, bodies, &[]) } else { print_face::Laid::default() };
     let (bytes, notes) = solidcraft_io::export_stl_face_solids(&state, bodies, quality)?;
+    ensure_export_parents(path)?;
     solidcraft_io::vfs::write(path, &bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let mut warnings = laid.warnings;
     warnings.extend(notes);
@@ -4679,9 +4751,8 @@ fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io
         targets.push((mtl_path.to_string_lossy().to_string(), files.mtl.as_bytes()));
     }
     targets.push((path.to_string(), files.obj.as_bytes()));
-    for (t, _) in &targets {
-        solidcraft_io::vfs::check(t).map_err(|e| EngineError::Other(format!("{t}: {e}")))?;
-    }
+    allow_export_targets(&targets)?;
+    ensure_export_targets(&targets)?;
     let mut written: Vec<String> = Vec::new();
     for (t, bytes) in &targets {
         if let Err(e) = solidcraft_io::vfs::write(t, bytes) {
@@ -4709,7 +4780,7 @@ fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io
 /// gives an image texture is refused: the file has no place for it, and writing the body without
 /// it would show it wrongly.
 fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: solidcraft_io::MeshQuality, hierarchy: bool) -> Result<Value> {
-    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    export_path_allowed(path)?;
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let world = s.world_state()?;
     let textured = super::render::textured_bodies(s, cmd)?;
@@ -4741,6 +4812,7 @@ fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: so
         &moved
     };
     let bytes = solidcraft_io::export_glb(doc, &s.model.state(), &world, bodies, &name, &solidcraft_io::GlbOptions { quality, hierarchy, glass })?;
+    ensure_export_parents(path)?;
     solidcraft_io::write_atomic(std::path::Path::new(path), &bytes, false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     Ok(json!({"path": path, "bytes": bytes.len(), "format": format!("{:?}", Format::Glb)}))
 }
@@ -4926,6 +4998,9 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     for t in std::iter::once(&dir).chain(&subfolders).chain(targets.iter().map(|(t, _)| t)) {
         solidcraft_io::vfs::check_new(t).map_err(|e| EngineError::Other(format!("{t}: {e}")))?;
     }
+    // Parents of the model folder, only inside an explicit allow-path root. The model folder
+    // itself, and `meshes/` and `textures/`, are still made below (a design folder included).
+    ensure_export_parents(&dir)?;
     // Missing folders above the model folder are made too: checked as a new destination, as the
     // files were above, so an allowed folder's new subfolders are in scope.
     for d in std::iter::once(&dir).chain(&subfolders) {
@@ -5019,7 +5094,7 @@ fn export_cadmpeg(
     choices: CadmpegChoices<'_>,
 ) -> Result<Value> {
     let CadmpegChoices { physics, setup, images, meshes_only } = choices;
-    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    export_path_allowed(path)?;
     let world = s.world_state()?;
     // The placements the world has, uncaptured moves included, so the assembly is written where
     // the design shows it, as chosen bodies are; with physics written, as URDF has them, a
@@ -5070,6 +5145,7 @@ fn export_cadmpeg(
             }
         }
     }
+    ensure_export_parents(path)?;
     solidcraft_io::write_atomic(std::path::Path::new(path), &bytes, false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let reply = ExportResult { path: path.to_string(), bytes: bytes.len(), format: format!("{format:?}"), warnings, ..ExportResult::default() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
@@ -5102,9 +5178,8 @@ fn write_package(path: &str, meshes: &[(String, Vec<u8>)], main: &[u8]) -> Resul
     let dir = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new(""));
     let mut targets: Vec<(String, &[u8])> = meshes.iter().map(|(n, b)| (dir.join(n).to_string_lossy().to_string(), b.as_slice())).collect();
     targets.push((path.to_string(), main));
-    for (t, _) in &targets {
-        solidcraft_io::vfs::check(t).map_err(|e| EngineError::Other(format!("{t}: {e}")))?;
-    }
+    allow_export_targets(&targets)?;
+    ensure_export_targets(&targets)?;
     let mut written: Vec<String> = Vec::new();
     for (t, bytes) in &targets {
         if let Err(e) = solidcraft_io::vfs::write(t, bytes) {
@@ -5233,12 +5308,11 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     let mut targets: Vec<(String, &[u8])> =
         pkg.meshes.iter().map(|(n, b)| (folder.join(format!("{name_start}{n}")).to_string_lossy().to_string(), b.as_slice())).collect();
     targets.push((path.to_string(), pkg.xml.as_bytes()));
-    for (t, _) in &targets {
-        solidcraft_io::vfs::check(t).map_err(|e| EngineError::Other(format!("{t}: {e}")))?;
-    }
+    allow_export_targets(&targets)?;
     if !pkg.meshes.is_empty() && solidcraft_io::safe_write::is_document_portal_grant_parent(&folder) {
         return Err(bad(cmd, "Save the URDF in Documents or give SolidCraft access to the export folder so it can write the meshes."));
     }
+    ensure_export_targets(&targets)?;
     if folder != dir && !pkg.meshes.is_empty() {
         let at = folder.to_string_lossy();
         solidcraft_io::vfs::create_dir_all(&at).map_err(|e| EngineError::Other(format!("{at}: {e}")))?;

@@ -2501,7 +2501,7 @@ fn hostile_arguments_never_panic() {
     let cmds = tool(&mut s, "list_commands", json!({}));
     for c in cmds.as_array().unwrap() {
         let id = c["id"].as_str().unwrap();
-        if matches!(id, "doc.open" | "file.save" | "file.save_as" | "file.export" | "file.save_mesh") {
+        if matches!(id, "doc.open" | "file.save" | "file.save_as" | "file.new_folder" | "file.export" | "file.save_mesh") {
             continue;
         }
         for v in hostile_values() {
