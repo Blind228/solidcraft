@@ -267,8 +267,8 @@ storage: the page moves the design in and out with the `document.export` and
 
 The web app is also a container image, `ghcr.io/tangency-labs/solidcraft-web`, for Linux on x86_64
 and ARM64: `latest` is the latest release, `0.14.0` or `0.14` a release, `edge` the newest `main`.
-It serves the app with nginx on port 8080 and keeps nothing on the server: designs stay in each
-visitor's browser.
+It serves the app with nginx on port 8080. By default, designs stay in each visitor's browser.
+An optional shared server folder is described below.
 
 ```sh
 docker run -d --name solidcraft -p 8080:8080 --restart unless-stopped ghcr.io/tangency-labs/solidcraft-web:latest
@@ -288,6 +288,52 @@ Then open `http://localhost:8080/`. On another machine the browser only saves de
 so put a reverse proxy with a certificate in front (Caddy, Traefik, nginx); the app works under
 any URL path, such as `https://example.com/cad/`. To build the image without Compose, from the
 repository root: `docker build -f packaging/docker/Dockerfile -t solidcraft-web .`
+
+#### Shared server folder
+
+The image keeps designs in each browser by default. To share designs between devices, mount a
+writable folder at `/designs` and enable `SOLIDCRAFT_SERVER_FOLDER=1`:
+
+```yaml
+services:
+  solidcraft:
+    image: ghcr.io/tangency-labs/solidcraft-web:latest
+    ports:
+      - "8080:8080"
+    environment:
+      SOLIDCRAFT_SERVER_FOLDER: "1"
+    volumes:
+      - /mnt/nas/solidcraft:/designs:rw
+    read_only: true
+    tmpfs:
+      - /tmp
+```
+
+Mount the NAS share on the host first and give the container's user (uid 101) read and write
+access to that folder. The container filesystem stays read-only. The design mount and `/tmp`
+are writable. Without the environment variable the folder endpoint stays off, and the app
+behaves as it does with no shared folder.
+
+Open and Save As then offer **Server folder**, beside **Computer** and **Browser storage**.
+Browse folders, create a folder, and open or save a design. Designs are ordinary `.sc` files.
+A file kept under the older `.solidcraft` name still opens. Save writes back to the server
+file and asks before overwriting a version that changed elsewhere. A same-origin link such
+as `/?open=/designs/Converted/part.sc` opens that file in place, so Save updates it. Other
+design links still open unsaved copies.
+
+`/designs/` answers GET, HEAD, PUT, DELETE, MKCOL and OPTIONS. A folder listing is JSON.
+Each file has a strong ETag, and a save sends it back so two people cannot quietly overwrite
+each other. Uploads are limited to 256 MiB and a listing to 10,000 entries. Names cannot
+contain traversal segments, backslashes, URL delimiters or hidden components. Symlinks are
+not served.
+
+The folder has no built-in authentication. Restrict the whole site, including `/designs/`,
+with a reverse proxy (basic authentication), a VPN such as Tailscale, or the access controls
+you already use, and use HTTPS on a network.
+
+The web app requests `/designs/` from the origin root. A reverse proxy has to route that
+path on the origin itself. Serving SolidCraft under a sub-path such as `/solidcraft/` does
+not move the endpoint.
 
 ### 3D mouse in the browser
 

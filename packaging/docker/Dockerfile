@@ -7,7 +7,8 @@
 #
 # Or `docker compose up` with packaging/docker/compose.yaml. Saving designs needs HTTPS or
 # localhost (the browser's private file storage), so put a TLS reverse proxy in front of it on a
-# server; the site works under any URL path.
+# server; the site works under any URL path. An optional shared folder stays off unless
+# SOLIDCRAFT_SERVER_FOLDER=1 and a writable directory is mounted at /designs.
 #
 # The site is wasm, the same on every platform, so it is built once on the build machine's own
 # platform even for a multi-platform image. CI builds it outside Docker (with its Rust cache and
@@ -36,7 +37,17 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM scratch AS site
 COPY --from=build /src/dist/web/ /
 
+# The folder endpoint is small and independent of the CAD and UI crates. It is built for each
+# target platform. The wasm site above is still built once, and CI can replace that stage.
+FROM rust:${RUST_VERSION}-alpine AS folder
+RUN apk add --no-cache musl-dev
+WORKDIR /src
+COPY . .
+RUN cargo build --locked --release -p solidcraft-web-folder
+
 FROM nginxinc/nginx-unprivileged:1.29-alpine
+COPY --from=folder /src/target/release/solidcraft-web-folder /usr/local/bin/
+COPY packaging/docker/25-server-folder.sh /docker-entrypoint.d/25-server-folder.sh
 COPY packaging/docker/nginx.conf /etc/nginx/conf.d/default.conf
 COPY LICENSE-MIT LICENSE-APACHE NOTICE THIRD-PARTY-LICENSES.txt /usr/share/doc/solidcraft/
 COPY --from=site / /srv/solidcraft/

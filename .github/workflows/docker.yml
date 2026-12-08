@@ -25,7 +25,14 @@ on:
   release:
     types: [published]
   pull_request:
-    paths: ["packaging/docker/**", ".github/workflows/docker.yml"]
+    paths:
+      [
+        "packaging/docker/**",
+        ".github/workflows/docker.yml",
+        "apps/solidcraft-web-folder/**",
+        "apps/solidcraft-web/src/server.rs",
+        "apps/solidcraft-web/src/server_web.rs",
+      ]
   workflow_dispatch:
     inputs:
       tag:
