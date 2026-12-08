@@ -7,6 +7,9 @@ if [ "${SOLIDCRAFT_SERVER_FOLDER:-0}" = 1 ]; then
     test -d /designs || { echo 'SOLIDCRAFT_SERVER_FOLDER=1 requires a writable /designs mount' >&2; exit 1; }
     test -w /designs || { echo '/designs must be writable by the container user (uid 101)' >&2; exit 1; }
     cat > /tmp/solidcraft-folder/location.conf <<'NGINX'
+# nginx decodes and merges dot segments before choosing a location, so an encoded
+# "/designs/%2e%2e/x" would otherwise fall through to the static site. Refuse it here.
+if ($request_uri ~* "^/designs/(.*/)?(\.|%2e)(\.|%2e)(/|%2f|%5c|\?|$)") { return 400; }
 location = /designs { return 308 /designs/; }
 location ^~ /designs/ {
     # Preserve strong content ETags for conditional writes.
