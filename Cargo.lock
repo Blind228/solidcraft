@@ -7101,10 +7101,19 @@ dependencies = [
  "solidcraft-ui-egui",
  "solidcraft-ui-text",
  "solidcraft-viewport-gpu",
+ "solidcraft-web-folder",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "solidcraft-web-folder"
+version = "0.57.0"
+dependencies = [
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

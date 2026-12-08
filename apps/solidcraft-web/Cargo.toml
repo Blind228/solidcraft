@@ -36,6 +36,7 @@ solidcraft-viewport-gpu = { workspace = true }
 # SolidCraft's look (icons, glyphs, built-in themes), installed at startup.
 solidcraft-look = { workspace = true }
 solidcraft-ui-text = { workspace = true }
+solidcraft-web-folder = { path = "../solidcraft-web-folder" }
 egui = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
@@ -54,7 +55,7 @@ web-sys = { version = "0.3", features = [
     "FileSystemHandle", "FileSystemDirectoryHandle", "FileSystemFileHandle", "FileSystemGetFileOptions", "FileSystemGetDirectoryOptions", "FileSystemWritableFileStream",
     "WritableStream", "File", "FileList", "Blob", "BlobPropertyBag", "Url", "HtmlAnchorElement", "HtmlInputElement", "Storage", "StorageEvent",
     "IdbFactory", "IdbDatabase", "IdbObjectStore", "IdbOpenDbRequest", "IdbRequest", "IdbTransaction", "IdbTransactionMode",
-    "Headers", "ReadableStream", "RequestCredentials", "RequestRedirect", "ReadableStreamDefaultReader",
+    "AbortSignal", "Headers", "ReadableStream", "RequestCache", "RequestCredentials", "RequestRedirect", "ReadableStreamDefaultReader",
     "BeforeUnloadEvent", "Event", "EventTarget", "KeyboardEvent", "Response", "FormData", "RequestInit", "MediaQueryList", "Gamepad", "Performance",
     "PointerEvent", "Node", "VisibilityState", "WheelEvent", "MouseEvent", "AddEventListenerOptions", "Touch", "TouchEvent", "TouchList",
     "DedicatedWorkerGlobalScope", "MessageEvent", "Worker", "WorkerGlobalScope", "WorkerOptions", "WorkerType",
