@@ -64,6 +64,7 @@ pub struct Entry {
 /// State shared between the async browser calls and the app's frames.
 #[derive(Default)]
 pub struct Files {
+    pub server: crate::server::State,
     pub entries: RefCell<Vec<Entry>>,
     /// Files read from the computer: (name, bytes, what to do).
     pub incoming: RefCell<Vec<(String, Vec<u8>, Intent)>>,
@@ -420,7 +421,7 @@ pub fn start(files: &Rc<Files>, suppress_recovery_after_leave: bool) {
 pub fn flush(files: &Rc<Files>) {
     for (path, bytes) in vfs::take_writes() {
         match disk::route(&path) {
-            disk::WriteTo::Opfs | disk::WriteTo::Disk => enqueue(files, Write { path, bytes, done: None }),
+            disk::WriteTo::Opfs | disk::WriteTo::Disk | disk::WriteTo::Server => enqueue(files, Write { path, bytes, done: None }),
             disk::WriteTo::Download => {
                 let name = path.strip_prefix(DOWNLOADS).unwrap_or(&path);
                 if let Err(e) = download(name, &bytes) {
@@ -448,6 +449,15 @@ pub fn persist_design(files: &Rc<Files>, path: String, bytes: Vec<u8>) -> Receiv
 }
 
 fn enqueue(files: &Rc<Files>, write: Write) {
+    if disk::route(&write.path) == disk::WriteTo::Server && !files.server.try_queue(write.bytes.len()) {
+        if let Some((_, done)) = write.done {
+            let _ = done.send(Err("Too many pending server writes".into()));
+        } else {
+            files.unsaved.borrow_mut().push(write.path);
+            files.say("Too many pending server writes", true);
+        }
+        return;
+    }
     files.writes.borrow_mut().push_back(write);
     if files.writing.replace(true) {
         return;
@@ -457,14 +467,19 @@ fn enqueue(files: &Rc<Files>, write: Write) {
         loop {
             let write = files.writes.borrow_mut().pop_front();
             let Some(Write { path, bytes, done }) = write else { break };
+            let server_bytes = (disk::route(&path) == disk::WriteTo::Server).then_some(bytes.len());
             let result = match disk::route(&path) {
                 disk::WriteTo::Opfs => store_opfs(&files, path.strip_prefix(OPFS).unwrap_or(&path), &bytes).await,
                 disk::WriteTo::Disk => disk::write(&path, &bytes).await,
+                disk::WriteTo::Server => crate::server::put(&files, &path, &bytes, done.is_some()).await,
                 disk::WriteTo::Download => download(path.strip_prefix(DOWNLOADS).unwrap_or(&path), &bytes),
                 // Explicit virtual paths (for example an API fixture under /upload) use the
                 // in-memory filesystem only. The regular Save picker never returns one.
                 disk::WriteTo::Memory => Ok(()),
             };
+            if let Some(bytes) = server_bytes {
+                files.server.finished_queue(bytes);
+            }
             if let Some((snapshot, done)) = done {
                 if result.is_ok() {
                     vfs::insert_if_unchanged(&path, snapshot, bytes);
@@ -475,11 +490,17 @@ fn enqueue(files: &Rc<Files>, write: Write) {
                 let shown = solidcraft_ui_egui::display_user_path(&path);
                 let _ = done.send(result.map_err(|e| format_write_error(shown, &e)));
             } else if let Err(e) = result {
-                if disk::route(&path) == disk::WriteTo::Disk {
-                    files.failed_disk(&path, &e);
-                } else {
-                    let shown = solidcraft_ui_egui::display_user_path(&path);
-                    files.say(format_write_error(shown, &e), true);
+                match disk::route(&path) {
+                    disk::WriteTo::Disk => files.failed_disk(&path, &e),
+                    disk::WriteTo::Server => {
+                        files.unsaved.borrow_mut().push(path.clone());
+                        let shown = solidcraft_ui_egui::display_user_path(&path);
+                        files.say(format_write_error(shown, &e), true);
+                    }
+                    _ => {
+                        let shown = solidcraft_ui_egui::display_user_path(&path);
+                        files.say(format_write_error(shown, &e), true);
+                    }
                 }
             }
             files.wake();

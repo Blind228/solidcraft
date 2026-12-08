@@ -203,7 +203,7 @@ fn show_disk_prompt(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.disk_prompt {
         return;
     }
-    let name = app.session.path.as_deref().map(file_name).unwrap_or_default();
+    let name = app.disk_conflict_path.as_deref().or(app.session.path.as_deref()).map(file_name).unwrap_or_default();
     let title = tr!("document.changed_on_disk", name = &name);
     let detail = tr!("document.changed_on_disk_detail", name = &name);
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_changed_on_disk"), "status_warning", &title)
@@ -235,9 +235,21 @@ pub fn answer_disk(app: &mut SolveApp, answer: DiskAnswer) {
     if !std::mem::take(&mut app.disk_prompt) {
         return;
     }
+    let conflict_path = app.disk_conflict_path.take();
+    // The server folder cannot see this answer on the save itself. It hears it before Overwrite
+    // starts the next save, which is the one that replaces the file.
+    if let Some(notify) = app.services.save_conflict_answer.take() {
+        notify(answer);
+        app.services.save_conflict_answer = Some(notify);
+    }
     match answer {
         DiskAnswer::SaveCopy => crate::toolbar::save_copy(app),
         DiskAnswer::Overwrite => {
+            // A rejected Save As still has the previous path. Write the file the user chose.
+            if let Some(path) = conflict_path {
+                app.session.path = Some(path);
+                app.session.mark_unsaved();
+            }
             if !crate::save_job::start(app, "file.save", {
                 let mut params = crate::toolbar::provenance_params(app);
                 params["overwrite"] = json!(true);

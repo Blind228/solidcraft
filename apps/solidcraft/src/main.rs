@@ -1312,6 +1312,8 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
         // Already an installed app: only the browser build offers to install.
         install_app: None,
         persist_design: None,
+        // Server-folder saves belong to the self-hosted web app. The desktop writes the file itself.
+        save_conflict_answer: None,
         can_restore: None,
         restore_file: None,
         download_design: None,

@@ -19,6 +19,8 @@ pub const DOWNLOADS_PREFIX: &str = "/downloads/";
 /// Where what a command wrote to an engine path goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteTo {
+    /// The optional folder on the same-origin server.
+    Server,
     /// The browser's private storage: the design (or recovery file) keeps its name there.
     Opfs,
     /// A file on the computer, through its handle.
@@ -32,7 +34,9 @@ pub enum WriteTo {
 /// Route a write by its path. OPFS paths always go to OPFS, whatever the browser can do: a design
 /// opened from the browser's storage keeps saving there until the user picks Save As.
 pub fn route(path: &str) -> WriteTo {
-    if path.starts_with(OPFS_PREFIX) {
+    if path.starts_with(solidcraft_web_folder::PREFIX) {
+        WriteTo::Server
+    } else if path.starts_with(OPFS_PREFIX) {
         WriteTo::Opfs
     } else if parse(path).is_some() {
         WriteTo::Disk
@@ -48,6 +52,7 @@ pub fn route(path: &str) -> WriteTo {
 pub fn design_save_route(path: &str) -> Result<WriteTo, &'static str> {
     let target = route(path);
     let valid = match target {
+        WriteTo::Server => solidcraft_web_folder::parse(path).is_some(),
         WriteTo::Opfs => path.strip_prefix(OPFS_PREFIX).is_some_and(|name| !name.is_empty() && !name.contains('/')),
         WriteTo::Disk | WriteTo::Download => true,
         WriteTo::Memory => false,
@@ -712,16 +717,35 @@ mod tests {
         assert_eq!(route("/disk/18f-2a/Bracket.solidcraft"), WriteTo::Disk);
         assert_eq!(route("/downloads/part.step"), WriteTo::Download);
         assert_eq!(route("/upload/part.step"), WriteTo::Memory);
+        assert_eq!(route("/server/Parts/part.sc"), WriteTo::Server);
+        assert_eq!(route("/server/legacy.solidcraft"), WriteTo::Server);
         // The temporary folder (a screenshot without a path, #7192) stays in memory.
         assert_eq!(route(&format!("{}/solidcraft-shot.png", solidcraft_engine::io::vfs::BROWSER_TEMP)), WriteTo::Memory);
     }
 
     #[test]
     fn design_saves_require_persistent_routes() {
-        for path in ["/x/y.sc", "/upload/part.sc", "/tmp/script.sc", "/disk/", "/disk/id/folder/part.sc", "/opfs/folder/part.sc", "/opfs/"] {
+        for path in [
+            "/x/y.sc",
+            "/upload/part.sc",
+            "/tmp/script.sc",
+            "/disk/",
+            "/disk/id/folder/part.sc",
+            "/opfs/folder/part.sc",
+            "/opfs/",
+            "/server/",
+            "/server/../part.sc",
+            "/server/.hidden.sc",
+        ] {
             assert!(design_save_route(path).is_err(), "{path}");
         }
-        for (path, target) in [("/opfs/part.sc", WriteTo::Opfs), ("/downloads/part.sc", WriteTo::Download), ("/disk/18f-2a/part.sc", WriteTo::Disk)] {
+        for (path, target) in [
+            ("/opfs/part.sc", WriteTo::Opfs),
+            ("/downloads/part.sc", WriteTo::Download),
+            ("/disk/18f-2a/part.sc", WriteTo::Disk),
+            ("/server/Parts/part.sc", WriteTo::Server),
+            ("/server/legacy.solidcraft", WriteTo::Server),
+        ] {
             assert_eq!(design_save_route(path), Ok(target));
         }
         // The disk writer must still check whether a syntactically valid handle

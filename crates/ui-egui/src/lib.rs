@@ -731,6 +731,10 @@ pub struct Services {
     /// Bring such a design back and open it when it arrives (asks the user for access, so call it
     /// in the click that chose it).
     pub restore_file: Option<Box<dyn Fn(&str)>>,
+    /// The web app's answer to the existing "changed elsewhere" question. A server-folder
+    /// overwrite uses it, because a host save only receives a path and bytes. None: the host
+    /// writes the file itself.
+    pub save_conflict_answer: Option<Box<dyn Fn(open_elsewhere::DiskAnswer)>>,
     /// The system keychain, for API agents' keys; None: keys can't be stored.
     pub secrets: Option<std::sync::Arc<dyn agent_chat::backend::Secrets>>,
     pub show_in_folder: Option<Box<dyn Fn(&str)>>,
@@ -1122,6 +1126,9 @@ pub struct SolveApp {
     pub lock_prompts: Vec<open_elsewhere::LockPrompt>,
     /// A Save waiting for "the file changed on disk" to be answered.
     pub disk_prompt: bool,
+    /// The file a host Save As was writing when that write was rejected as stale. Overwrite
+    /// saves this path; Cancel and Save a copy leave the open design's path as it was.
+    pub disk_conflict_path: Option<String>,
     /// Update Links, Open Linked Design or Reload from file waiting for a network server to be allowed.
     pub network_prompt: Option<network_prompt::NetworkPrompt>,
     /// Designs just opened whose out-of-date links are in other folders, asking whether to load
@@ -1542,6 +1549,7 @@ impl SolveApp {
             locks: None,
             lock_prompts: Vec::new(),
             disk_prompt: false,
+            disk_conflict_path: None,
             network_prompt: None,
             link_folders_prompt: Vec::new(),
             link_folders_held: Vec::new(),

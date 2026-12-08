@@ -250,6 +250,17 @@ fn finish_host(app: &mut SolveApp, save: HostSaving, result: Result<(), String>)
     let HostSaving { command, copy, original_name, value, reply, check, .. } = save;
     let owns = |session: &Session| session.uid == copy.uid && session.document_id == copy.document_id;
     let active = owns(&app.session);
+    // A server folder rejected a stale save. The scratch copy was not adopted, so the design is
+    // still unsaved. Hold close and quit on the existing question instead of finishing as an error.
+    // A scripted save (it has a reply) reports the error and does not open the question here.
+    if reply.is_none() && active && result.as_ref().is_err_and(|error| changed_elsewhere(error)) {
+        app.disk_prompt = true;
+        // Save As has not been adopted, so the open design still names the previous file.
+        // Overwrite must write the file that was rejected, and the question must name it.
+        app.disk_conflict_path = if copy.path.as_deref() != app.session.path.as_deref() { copy.path.clone() } else { None };
+        app.session.mark_unsaved();
+        return;
+    }
     let mut dirty = false;
     let result = result.map(|()| {
         let owner =
@@ -790,6 +801,10 @@ fn finish_result(app: &mut SolveApp, command: &str, result: &Result<Value, Strin
     show_warning(app, result);
 }
 
+fn changed_elsewhere(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("changed elsewhere")
+}
+
 fn show_warning(app: &mut SolveApp, result: &Result<Value, String>) {
     if let Some(first) = result.as_ref().ok().and_then(|v| v["warnings"].as_array()).and_then(|w| w.first()).and_then(Value::as_str) {
         app.set_status(first, true);
@@ -1032,6 +1047,98 @@ mod tests {
             done.send(Ok(())).unwrap();
             super::tick(&mut h.app, false);
         }
+    }
+
+    #[test]
+    fn a_stale_host_save_asks_the_changed_elsewhere_question_and_keeps_the_design_open() {
+        let mut h = crate::scenario::Harness::new();
+        let writes = browser_writes(&mut h.app);
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let path = h.dir.join("Host.sc");
+        let destination = path.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(destination.clone())))));
+        crate::documents::close(&mut h.app, 0, false);
+        crate::documents::answer_prompt(&mut h.app, crate::documents::Answer::Save);
+        h.frames(2);
+        assert!(h.app.file_picker_busy() && h.app.session.is_dirty());
+        let (_, _, done) = writes.borrow_mut().pop().unwrap();
+        done.send(Err("Host.sc: The server file changed elsewhere".into())).unwrap();
+        super::tick(&mut h.app, false);
+        assert!(h.app.disk_prompt);
+        assert!(h.app.session.is_dirty());
+        assert_eq!(h.app.docs.count(), 1);
+        assert!(h.app.file_picker_busy(), "close stays pending until the question is answered");
+        assert!(h.app.status.as_ref().is_none_or(|(_, _, error)| !*error));
+        crate::open_elsewhere::answer_disk(&mut h.app, crate::open_elsewhere::DiskAnswer::Cancel);
+        assert!(!h.app.disk_prompt);
+        assert!(h.app.session.is_dirty());
+        assert_eq!(h.app.docs.count(), 1);
+    }
+
+    #[test]
+    fn a_stale_save_as_overwrite_writes_the_chosen_file() {
+        let mut h = crate::scenario::Harness::new();
+        let writes = browser_writes(&mut h.app);
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let old = h.dir.join("Old.sc");
+        h.app.session.path = Some(old.to_string_lossy().into_owned());
+        h.app.session.mark_saved();
+        let new_path = h.dir.join("New.sc").to_string_lossy().into_owned();
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path": new_path})));
+        let (sent, _, done) = writes.borrow_mut().pop().unwrap();
+        assert_eq!(sent, new_path);
+        assert_eq!(h.app.session.path.as_deref(), Some(old.to_str().unwrap()));
+        done.send(Err("New.sc: The server file changed elsewhere".into())).unwrap();
+        super::tick(&mut h.app, false);
+        assert!(h.app.disk_prompt);
+        assert_eq!(h.app.session.path.as_deref(), Some(old.to_str().unwrap()));
+        assert_eq!(h.app.disk_conflict_path.as_deref(), Some(new_path.as_str()));
+        crate::open_elsewhere::answer_disk(&mut h.app, crate::open_elsewhere::DiskAnswer::Overwrite);
+        let (sent, _, done) = writes.borrow_mut().pop().unwrap();
+        assert_eq!(sent, new_path);
+        assert_eq!(h.app.session.path.as_deref(), Some(new_path.as_str()));
+        done.send(Ok(())).unwrap();
+        super::tick(&mut h.app, false);
+        assert!(!h.app.session.is_dirty());
+        assert!(h.app.disk_conflict_path.is_none());
+    }
+
+    #[test]
+    fn a_scripted_host_save_reports_a_stale_server_file_without_the_question() {
+        let mut h = crate::scenario::Harness::new();
+        let writes = browser_writes(&mut h.app);
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let path = h.dir.join("Host.sc");
+        h.app.session.path = Some(path.to_string_lossy().into_owned());
+        h.app.session.mark_unsaved();
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::start_host(&mut h.app, "file.save", json!({}), Some(tx), None).unwrap();
+        let (_, _, done) = writes.borrow_mut().pop().unwrap();
+        done.send(Err("The server file changed elsewhere".into())).unwrap();
+        super::tick(&mut h.app, false);
+        assert!(!h.app.disk_prompt);
+        let reply = rx.recv().unwrap();
+        assert_eq!(reply["ok"], false);
+        assert!(reply["error"].as_str().unwrap().contains("changed elsewhere"));
+        assert!(h.app.session.is_dirty());
+    }
+
+    #[test]
+    fn the_changed_elsewhere_answer_is_reported_before_the_next_save() {
+        let mut h = crate::scenario::Harness::new();
+        let writes = browser_writes(&mut h.app);
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let path = h.dir.join("Host.sc");
+        h.app.session.path = Some(path.to_string_lossy().into_owned());
+        h.app.session.mark_unsaved();
+        let seen = Rc::new(std::cell::Cell::new(None));
+        let slot = seen.clone();
+        h.app.services.save_conflict_answer = Some(Box::new(move |answer| slot.set(Some(answer))));
+        h.app.disk_prompt = true;
+        crate::open_elsewhere::answer_disk(&mut h.app, crate::open_elsewhere::DiskAnswer::Overwrite);
+        assert_eq!(seen.get(), Some(crate::open_elsewhere::DiskAnswer::Overwrite));
+        assert!(!h.app.disk_prompt);
+        assert_eq!(writes.borrow().len(), 1, "overwrite starts the replacement save");
     }
 
     #[test]
