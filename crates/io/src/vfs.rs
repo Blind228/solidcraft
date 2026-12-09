@@ -1353,6 +1353,341 @@ pub fn create_folder(path: &str) -> Result<bool> {
     }
 }
 
+/// Move or rename `from` onto `to` with [`std::fs::rename`] only. Nothing is overwritten, copied,
+/// or deleted as a fallback, and a cross-device move is an error. A symbolic link at the source,
+/// the destination, or any existing ancestor is refused. Under an agent's scope both paths are
+/// judged ([`check`], [`check_new`]), `..` is refused, the destination must lie in an explicit
+/// root, and missing destination parents are created with [`create_missing_parents`]. A
+/// destination inside that root's `.trash` folder is refused. Moving out of `.trash` is allowed,
+/// including when hidden names are otherwise refused, but only for the top-level `.trash` of an
+/// explicit root. The allowed root itself and the `.trash` folder itself are refused. With no
+/// scope, the caller's own paths are moved and no parent is created. In the browser there is no disk.
+pub fn move_entry(from: &str, to: &str) -> Result<()> {
+    if cfg!(target_arch = "wasm32") {
+        let _ = (from, to);
+        Err(Error::new(ErrorKind::Unsupported, "a file cannot be moved in the browser: there is no disk"))
+    } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            move_entry_native(from, to)
+        }
+        #[cfg(target_arch = "wasm32")]
+        Err(Error::new(ErrorKind::Unsupported, "a file cannot be moved in the browser: there is no disk"))
+    }
+}
+
+/// Move `path` into `<root>/.trash/<relative path>`, where `root` is the explicit folder of the
+/// active scope that contains it. Parents inside `.trash` are created with [`std::fs::create_dir`].
+/// An existing trash destination keeps a `deleted-<utc>` suffix, then `-2`, `-3`, …, so nothing
+/// is overwritten. Trashing a root, the `.trash` folder, or something already in it is refused.
+/// With no scope this refuses and deletes nothing. In the browser there is no disk.
+pub fn trash_entry(path: &str) -> Result<String> {
+    if cfg!(target_arch = "wasm32") {
+        let _ = path;
+        Err(Error::new(ErrorKind::Unsupported, "a file cannot be trashed in the browser: there is no disk"))
+    } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            trash_entry_native(path)
+        }
+        #[cfg(target_arch = "wasm32")]
+        Err(Error::new(ErrorKind::Unsupported, "a file cannot be trashed in the browser: there is no disk"))
+    }
+}
+
+/// The leaf name of a trash collision: `part.sc` becomes `part.deleted-<stamp>.sc`, a folder or a
+/// name with no extension becomes `Name.deleted-<stamp>`, and the next free name adds `-2`, `-3`.
+#[cfg(not(target_arch = "wasm32"))]
+fn trash_leaf(name: &str, stamp: &str, n: u32, directory: bool) -> String {
+    let suffix = if n <= 1 { format!("deleted-{stamp}") } else { format!("deleted-{stamp}-{n}") };
+    if directory {
+        return format!("{name}.{suffix}");
+    }
+    match name.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < name.len() => format!("{}.{suffix}.{}", &name[..dot], &name[dot + 1..]),
+        _ => format!("{name}.{suffix}"),
+    }
+}
+
+/// The first free trash leaf. `taken` reports a name that is already there, including a dangling link.
+#[cfg(not(target_arch = "wasm32"))]
+fn choose_trash_leaf(name: &str, directory: bool, stamp: &str, taken: impl Fn(&str) -> bool) -> Option<String> {
+    if !taken(name) {
+        return Some(name.to_string());
+    }
+    for n in 1..10_000u32 {
+        let candidate = trash_leaf(name, stamp, n, directory);
+        if !taken(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// `YYYYMMDDTHHMMSSZ` in UTC, with no separators.
+#[cfg(not(target_arch = "wasm32"))]
+fn utc_stamp() -> String {
+    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let days = i64::try_from(seconds / 86_400).unwrap_or(0);
+    let time = seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z", time / 3600, (time % 3600) / 60, time % 60)
+}
+
+/// Howard Hinnant's `civil_from_days`. `days` counts from 1970-01-01.
+#[cfg(not(target_arch = "wasm32"))]
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = u64::try_from(z - era * 146_097).unwrap_or(0);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let mut year = i64::try_from(yoe).unwrap_or(0) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    (i32::try_from(year).unwrap_or(1970), month as u32, day as u32)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn move_entry_native(from: &str, to: &str) -> Result<()> {
+    match current_scope() {
+        Some(scope) => move_in_scope(&scope, from, to),
+        None => move_unscoped(from, to),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn move_unscoped(from: &str, to: &str) -> Result<()> {
+    let from_path = std::path::Path::new(from);
+    let to_path = std::path::Path::new(to);
+    refuse_source_symlinks(from_path)?;
+    let from_canonical = std::fs::canonicalize(from_path)?;
+    dest_is_free(to_path)?;
+    let resolved = resolve_new(to_path)?;
+    refuse_into_self(&from_canonical, &resolved)?;
+    if std::fs::symlink_metadata(to_path).is_ok() {
+        return Err(exists_error(to));
+    }
+    rename_same_filesystem(from_path, to_path)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn move_in_scope(scope: &PathScope, from: &str, to: &str) -> Result<()> {
+    refuse_dotdot(from)?;
+    refuse_dotdot(to)?;
+    let from_path = std::path::Path::new(from);
+    let to_path = std::path::Path::new(to);
+    refuse_source_symlinks(from_path)?;
+    let from_canonical = std::fs::canonicalize(from_path)?;
+    authorize_move_source(scope, from, &from_canonical)?;
+    dest_is_free(to_path)?;
+    let resolved = resolve_new(to_path)?;
+    scope.check_new(to)?;
+    scope.require_explicit_root(to, &resolved)?;
+    refuse_root_or_trash_dest(scope, to, &resolved)?;
+    refuse_into_self(&from_canonical, &resolved)?;
+    if std::fs::symlink_metadata(to_path).is_ok() || std::fs::symlink_metadata(&resolved).is_ok() {
+        return Err(exists_error(to));
+    }
+    scope.create_missing_parents(to)?;
+    if std::fs::symlink_metadata(to_path).is_ok() {
+        return Err(exists_error(to));
+    }
+    rename_same_filesystem(from_path, to_path)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn trash_entry_native(path: &str) -> Result<String> {
+    let Some(scope) = current_scope() else {
+        return Err(Error::new(ErrorKind::PermissionDenied, "trash needs an allowed folder, start with --allow-path"));
+    };
+    refuse_dotdot(path)?;
+    let given = std::path::Path::new(path);
+    refuse_source_symlinks(given)?;
+    let meta = std::fs::symlink_metadata(given)?;
+    if meta.file_type().is_symlink() {
+        return Err(symlink_error(path));
+    }
+    scope.check(path)?;
+    let canonical = std::fs::canonicalize(given)?;
+    let Some(root) = longest_explicit(&scope, &canonical) else { return Err(scope.outside(path)) };
+    let Ok(rel) = canonical.strip_prefix(root) else { return Err(scope.outside(path)) };
+    if rel.as_os_str().is_empty() {
+        return Err(Error::new(ErrorKind::PermissionDenied, format!("{path}: cannot trash an allowed folder")));
+    }
+    if rel_in_trash(rel) {
+        return Err(Error::new(ErrorKind::PermissionDenied, format!("{path}: already in the trash folder; it was not deleted")));
+    }
+    let dest = trash_destination(root, rel, meta.is_dir())?;
+    rename_same_filesystem(&canonical, &dest)?;
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn trash_destination(root: &std::path::Path, rel: &std::path::Path, directory: bool) -> Result<std::path::PathBuf> {
+    let Some(leaf) = rel.file_name().and_then(|name| name.to_str()) else {
+        return Err(Error::new(ErrorKind::InvalidInput, "a trash path needs a name"));
+    };
+    let parent = root.join(".trash").join(rel.parent().unwrap_or(std::path::Path::new("")));
+    make_missing_dirs(&parent)?;
+    let name = choose_trash_leaf(leaf, directory, &utc_stamp(), |candidate| std::fs::symlink_metadata(parent.join(candidate)).is_ok())
+        .ok_or_else(|| Error::new(ErrorKind::AlreadyExists, "the trash folder has no free name"))?;
+    let dest = parent.join(name);
+    if std::fs::symlink_metadata(&dest).is_ok() {
+        return Err(Error::new(ErrorKind::AlreadyExists, format!("{}: the destination already exists", dest.display())));
+    }
+    Ok(dest)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn authorize_move_source(scope: &PathScope, from: &str, canonical: &std::path::Path) -> Result<()> {
+    if scope.roots().iter().any(|root| root == canonical) {
+        return Err(Error::new(ErrorKind::PermissionDenied, format!("{from}: cannot move an allowed folder")));
+    }
+    match scope.check(from) {
+        Ok(()) => {
+            if trash_dir_itself(scope, canonical) {
+                Err(Error::new(ErrorKind::PermissionDenied, format!("{from}: cannot move the trash folder")))
+            } else {
+                Ok(())
+            }
+        }
+        Err(error) => {
+            if restore_source(scope, canonical) {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn restore_source(scope: &PathScope, canonical: &std::path::Path) -> bool {
+    let Some(root) = longest_explicit(scope, canonical) else { return false };
+    let Ok(rel) = canonical.strip_prefix(root) else { return false };
+    let mut parts = rel.components();
+    let Some(std::path::Component::Normal(first)) = parts.next() else { return false };
+    if first != ".trash" {
+        return false;
+    }
+    let rest: Vec<_> = parts.collect();
+    !rest.is_empty() && rest.iter().all(|part| matches!(part, std::path::Component::Normal(name) if !hidden(name)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn trash_dir_itself(scope: &PathScope, canonical: &std::path::Path) -> bool {
+    longest_explicit(scope, canonical).and_then(|root| canonical.strip_prefix(root).ok()).is_some_and(|rel| rel.as_os_str() == ".trash")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn refuse_root_or_trash_dest(scope: &PathScope, to: &str, resolved: &std::path::Path) -> Result<()> {
+    let Some(root) = longest_explicit(scope, resolved) else { return Ok(()) };
+    let Ok(rel) = resolved.strip_prefix(root) else { return Ok(()) };
+    if rel.as_os_str().is_empty() {
+        return Err(Error::new(ErrorKind::PermissionDenied, format!("{to}: cannot move onto an allowed folder")));
+    }
+    if rel_in_trash(rel) {
+        return Err(Error::new(ErrorKind::PermissionDenied, format!("{to}: a destination inside the trash folder is refused; use file.trash")));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn rel_in_trash(rel: &std::path::Path) -> bool {
+    rel.components().next().is_some_and(|part| part.as_os_str() == ".trash")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn longest_explicit<'a>(scope: &'a PathScope, path: &std::path::Path) -> Option<&'a std::path::Path> {
+    scope.roots().iter().filter(|root| path.starts_with(root)).max_by_key(|root| root.components().count()).map(std::path::PathBuf::as_path)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn refuse_dotdot(path: &str) -> Result<()> {
+    if path.split(['/', '\\']).any(|part| part == "..") {
+        Err(Error::new(ErrorKind::PermissionDenied, format!("{path}: `..` is not allowed")))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn refuse_into_self(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
+    if to == from || to.starts_with(from) {
+        Err(Error::new(ErrorKind::InvalidInput, format!("{}: cannot move a path into itself or into its own subfolder", from.display())))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn refuse_source_symlinks(path: &std::path::Path) -> Result<()> {
+    let mut at = std::path::PathBuf::new();
+    for part in path.components() {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(symlink_error(&path.to_string_lossy())),
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// The destination is free when its final component is missing. An existing entry, including a
+/// dangling symbolic link, is refused. A symbolic link in an existing ancestor is refused too.
+#[cfg(not(target_arch = "wasm32"))]
+fn dest_is_free(path: &std::path::Path) -> Result<()> {
+    let parts: Vec<_> = path.components().collect();
+    let mut at = std::path::PathBuf::new();
+    for (index, part) in parts.iter().enumerate() {
+        at.push(part);
+        let last = index + 1 == parts.len();
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() && last => return Err(exists_error(&path.to_string_lossy())),
+            Ok(meta) if meta.file_type().is_symlink() => return Err(symlink_error(&path.to_string_lossy())),
+            Ok(_) if last => return Err(exists_error(&path.to_string_lossy())),
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn symlink_error(path: &str) -> Error {
+    Error::new(ErrorKind::InvalidInput, format!("{path}: symbolic links are not moved or renamed"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn exists_error(path: &str) -> Error {
+    Error::new(ErrorKind::AlreadyExists, format!("{path}: the destination already exists"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn rename_same_filesystem(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(cross_device(error)),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cross_device(error: Error) -> Error {
+    if error.kind() == ErrorKind::CrossesDevices || error.raw_os_error() == Some(18) {
+        Error::new(ErrorKind::CrossesDevices, "cannot move onto another filesystem; the file was not copied or deleted")
+    } else {
+        error
+    }
+}
+
 /// The start of a path that names a file in one of a plugin's granted folders by the grant's
 /// name, `grant:<name>/<path inside it>`, so the plugin need not know where the folder is.
 pub const GRANT_PREFIX: &str = "grant:";
@@ -2282,5 +2617,169 @@ mod tests {
         assert!(err.contains("temporary folder"), "{err}");
         assert_eq!(super::design_folder_refusal_resolved(Path::new(r"\\?\D:\Scratch\Temp\project"), home_p, temp, Some(b'C')), None);
         assert_eq!(super::design_folder_refusal_resolved(Path::new(r"\\?\D:\Projects\CAD"), home_p, temp, Some(b'C')), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn trash_names_keep_the_extension_and_a_cross_device_move_is_not_a_copy() {
+        assert_eq!(super::civil_from_days(0), (1970, 1, 1));
+        assert_eq!(super::civil_from_days(10957), (2000, 1, 1));
+        let stamp = "20261208T201500Z";
+        assert_eq!(super::trash_leaf("part.sc", stamp, 1, false), "part.deleted-20261208T201500Z.sc");
+        assert_eq!(super::trash_leaf("a.b.sc", stamp, 1, false), "a.b.deleted-20261208T201500Z.sc");
+        assert_eq!(super::trash_leaf(".gitignore", stamp, 1, false), ".gitignore.deleted-20261208T201500Z");
+        assert_eq!(super::trash_leaf("my.folder", stamp, 1, true), "my.folder.deleted-20261208T201500Z");
+        assert_eq!(super::trash_leaf("part.sc", stamp, 2, false), "part.deleted-20261208T201500Z-2.sc");
+        let taken = |name: &str| name == "part.sc" || name == "part.deleted-20261208T201500Z.sc";
+        assert_eq!(super::choose_trash_leaf("part.sc", false, stamp, taken).as_deref(), Some("part.deleted-20261208T201500Z-2.sc"));
+        assert_eq!(super::choose_trash_leaf("free.sc", false, stamp, taken).as_deref(), Some("free.sc"));
+        let mapped = super::cross_device(std::io::Error::from_raw_os_error(18));
+        assert_eq!(mapped.kind(), std::io::ErrorKind::CrossesDevices);
+        assert!(mapped.to_string().contains("not copied or deleted"), "{mapped}");
+        let stamp_now = super::utc_stamp();
+        assert_eq!(stamp_now.len(), 16, "{stamp_now}");
+        assert!(stamp_now.ends_with('Z') && stamp_now.as_bytes().get(8) == Some(&b'T'), "{stamp_now}");
+    }
+
+    /// Move, rename and trash stay inside an explicit root: escapes, `..`, symbolic links,
+    /// overwrites and a folder moved into itself create nothing and remove nothing. A clash in
+    /// `.trash` gains a timestamp suffix. Restoring is a move out of `.trash`. With no scope,
+    /// trash refuses and a caller's own rename still works.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn move_rename_and_trash_stay_inside_an_explicit_root() {
+        struct Remove<'a>(&'a std::path::Path);
+        impl Drop for Remove<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(self.0);
+            }
+        }
+        let base = super::temp_dir().join(format!("solidcraft-vfs-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, out) = (base.join("root"), base.join("out"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let _keep = Remove(&base);
+        let s = |path: std::path::PathBuf| path.to_string_lossy().into_owned();
+        std::fs::create_dir_all(root.join("Parts/sub")).unwrap();
+        std::fs::write(root.join("Parts/sub/part.sc"), b"part-bytes").unwrap();
+        std::fs::write(root.join("note.txt"), b"note").unwrap();
+        let scope = super::PathScope::new([root.clone()]);
+
+        super::scoped(Some(scope.clone()), || {
+            let err = super::trash_entry(&s(root.clone())).unwrap_err();
+            assert!(err.to_string().contains("cannot trash an allowed folder"), "{err}");
+            super::move_entry(&s(root.join("note.txt")), &s(root.join("notes/note.txt"))).unwrap();
+            assert_eq!(std::fs::read(root.join("notes/note.txt")).unwrap(), b"note");
+            assert!(!root.join("note.txt").exists());
+            super::move_entry(&s(root.join("notes/note.txt")), &s(root.join("note.txt"))).unwrap();
+
+            let escaped = s(root.join("../out/escaped.txt"));
+            let err = super::move_entry(&s(root.join("note.txt")), &escaped).unwrap_err();
+            assert!(err.to_string().contains(".."), "{err}");
+            assert!(!out.join("escaped.txt").exists());
+            assert_eq!(std::fs::read(root.join("note.txt")).unwrap(), b"note");
+
+            let err = super::move_entry(&s(out.join("nope.txt")), &s(root.join("nope.txt"))).unwrap_err();
+            assert!(err.to_string().contains("outside") || err.kind() == std::io::ErrorKind::NotFound, "{err}");
+            assert!(!root.join("nope.txt").exists());
+
+            std::fs::write(root.join("kept.txt"), b"kept").unwrap();
+            let err = super::move_entry(&s(root.join("note.txt")), &s(root.join("kept.txt"))).unwrap_err();
+            assert!(err.to_string().contains("already exists"), "{err}");
+            assert_eq!(std::fs::read(root.join("note.txt")).unwrap(), b"note");
+            assert_eq!(std::fs::read(root.join("kept.txt")).unwrap(), b"kept");
+
+            let err = super::move_entry(&s(root.join("Parts")), &s(root.join("Parts/nested"))).unwrap_err();
+            assert!(err.to_string().contains("into itself"), "{err}");
+            assert!(!root.join("Parts/nested").exists());
+            assert_eq!(std::fs::read(root.join("Parts/sub/part.sc")).unwrap(), b"part-bytes");
+
+            let err = super::move_entry(&s(root.clone()), &s(root.join("renamed-root"))).unwrap_err();
+            assert!(err.to_string().contains("cannot move an allowed folder"), "{err}");
+            let err = super::move_entry(&s(root.join("note.txt")), &s(root.join(".trash/note.txt"))).unwrap_err();
+            assert!(err.to_string().contains("trash folder"), "{err}");
+            assert!(!root.join(".trash").exists(), "a refused move does not create .trash");
+
+            let trashed = super::trash_entry(&s(root.join("Parts/sub/part.sc"))).unwrap();
+            assert_eq!(std::fs::read(&trashed).unwrap(), b"part-bytes");
+            assert_eq!(std::path::Path::new(&trashed), root.join(".trash/Parts/sub/part.sc"));
+            assert!(!root.join("Parts/sub/part.sc").exists());
+            std::fs::write(root.join("Parts/sub/part.sc"), b"again").unwrap();
+            let second = super::trash_entry(&s(root.join("Parts/sub/part.sc"))).unwrap();
+            assert_ne!(second, trashed);
+            assert!(std::path::Path::new(&second).file_name().unwrap().to_string_lossy().contains(".deleted-"), "{second}");
+            assert!(second.ends_with(".sc"), "{second}");
+            assert_eq!(std::fs::read(&trashed).unwrap(), b"part-bytes");
+            assert_eq!(std::fs::read(&second).unwrap(), b"again");
+
+            let err = super::trash_entry(&trashed).unwrap_err();
+            assert!(err.to_string().contains("already in the trash"), "{err}");
+            assert_eq!(std::fs::read(&trashed).unwrap(), b"part-bytes");
+            std::fs::create_dir_all(root.join(".trash")).unwrap();
+            let err = super::trash_entry(&s(root.join(".trash"))).unwrap_err();
+            assert!(err.to_string().contains("trash"), "{err}");
+            assert!(root.join(".trash/Parts/sub/part.sc").is_file());
+
+            let restored = s(root.join("Parts/sub/restored.sc"));
+            super::move_entry(&trashed, &restored).unwrap();
+            assert_eq!(std::fs::read(&restored).unwrap(), b"part-bytes");
+            assert!(!std::path::Path::new(&trashed).exists());
+        });
+
+        let hidden = super::PathScope::new([root.clone()]).without_hidden();
+        std::fs::write(root.join(".secret"), b"secret").unwrap();
+        std::fs::create_dir_all(root.join(".trash")).unwrap();
+        std::fs::write(root.join(".trash/hidden.sc"), b"hidden-bytes").unwrap();
+        super::scoped(Some(hidden), || {
+            let err = super::move_entry(&s(root.join(".secret")), &s(root.join("secret.txt"))).unwrap_err();
+            assert!(
+                err.to_string().contains("outside") || err.to_string().contains("hidden") || err.kind() == std::io::ErrorKind::PermissionDenied,
+                "{err}"
+            );
+            assert_eq!(std::fs::read(root.join(".secret")).unwrap(), b"secret");
+            super::move_entry(&s(root.join(".trash/hidden.sc")), &s(root.join("hidden-restored.sc"))).unwrap();
+            assert_eq!(std::fs::read(root.join("hidden-restored.sc")).unwrap(), b"hidden-bytes");
+        });
+
+        #[cfg(unix)]
+        {
+            std::fs::write(root.join("target.sc"), b"target").unwrap();
+            std::os::unix::fs::symlink("target.sc", root.join("link.sc")).unwrap();
+            std::os::unix::fs::symlink(&out, root.join("escape")).unwrap();
+            std::os::unix::fs::symlink(root.join("missing-target"), root.join("dangling")).unwrap();
+            super::scoped(Some(scope.clone()), || {
+                let err = super::move_entry(&s(root.join("link.sc")), &s(root.join("moved-link.sc"))).unwrap_err();
+                assert!(err.to_string().contains("symbolic link"), "{err}");
+                assert_eq!(std::fs::read(root.join("target.sc")).unwrap(), b"target");
+                assert!(root.join("link.sc").exists());
+                let err = super::move_entry(&s(root.join("note.txt")), &s(root.join("dangling"))).unwrap_err();
+                assert!(err.to_string().contains("already exists"), "{err}");
+                assert_eq!(std::fs::read(root.join("note.txt")).unwrap(), b"note");
+                let err = super::move_entry(&s(root.join("note.txt")), &s(root.join("escape/out.txt"))).unwrap_err();
+                assert!(err.to_string().contains("symbolic link") || err.to_string().contains("outside"), "{err}");
+                assert!(!out.join("out.txt").exists());
+            });
+        }
+
+        let design = super::PathScope::new([]).with_design_folder(&root);
+        super::scoped(Some(design), || {
+            let err = super::move_entry(&s(root.join("note.txt")), &s(root.join("only-design/note.txt"))).unwrap_err();
+            assert!(err.to_string().contains("outside") || err.to_string().contains("folder does not exist"), "{err}");
+            assert!(!root.join("only-design").exists());
+            let err = super::trash_entry(&s(root.join("note.txt"))).unwrap_err();
+            assert!(
+                err.to_string().contains("outside") || err.to_string().contains("allow-path") || err.to_string().contains("allowed folder"),
+                "{err}"
+            );
+        });
+        assert_eq!(std::fs::read(root.join("note.txt")).unwrap(), b"note");
+
+        let err = super::trash_entry(&s(root.join("note.txt"))).unwrap_err();
+        assert_eq!(err.to_string(), "trash needs an allowed folder, start with --allow-path");
+        assert_eq!(std::fs::read(root.join("note.txt")).unwrap(), b"note");
+        super::move_entry(&s(root.join("note.txt")), &s(root.join("renamed-note.txt"))).unwrap();
+        assert_eq!(std::fs::read(root.join("renamed-note.txt")).unwrap(), b"note");
+        assert!(!out.join("escaped.txt").exists());
     }
 }
