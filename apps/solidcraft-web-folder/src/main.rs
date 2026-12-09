@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use solidcraft_web_folder::{MAX_LIST_BYTES, MAX_LISTING, from_endpoint, valid};
+use solidcraft_web_folder::{MAX_LIST_BYTES, MAX_LISTING, choose_trash_leaf, from_endpoint_trash, utc_stamp, valid, valid_trash};
 
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const MARKER: &str = "X-SolidCraft-Folder";
@@ -37,11 +37,23 @@ fn etag(bytes: &[u8]) -> String {
 
 /// Reject a symlink at every component. A missing component is allowed: a save creates the file.
 fn resolve(root: &Path, name: &str) -> io::Result<PathBuf> {
+    resolve_components(root, name, false)
+}
+
+/// Like [`resolve`], but a symlink at the final component is kept. MOVE treats that leaf as an
+/// existing destination (412), including a dangling symlink, and still refuses a symlinked ancestor.
+fn resolve_dest(root: &Path, name: &str) -> io::Result<PathBuf> {
+    resolve_components(root, name, true)
+}
+
+fn resolve_components(root: &Path, name: &str, allow_final_symlink: bool) -> io::Result<PathBuf> {
     let mut path = root.to_path_buf();
-    for part in name.split('/').filter(|part| !part.is_empty()) {
+    let parts: Vec<&str> = name.split('/').filter(|part| !part.is_empty()).collect();
+    for (index, part) in parts.iter().enumerate() {
         path.push(part);
+        let last = allow_final_symlink && index + 1 == parts.len();
         match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => return Err(io::Error::other("symlinks are not served")),
+            Ok(meta) if meta.file_type().is_symlink() && !last => return Err(io::Error::other("symlinks are not served")),
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -122,14 +134,115 @@ fn listing(path: &Path) -> io::Result<Reply> {
     Ok((200, String::new(), bytes))
 }
 
+/// The path of a `Destination` header: an endpoint path, or the path of an absolute http(s) URL.
+/// Query and fragment are dropped. Decoding uses the same rules as the request path.
+fn destination_name(value: &str) -> Option<String> {
+    let value = value.trim();
+    let path = if let Some(rest) = value.strip_prefix("https://").or_else(|| value.strip_prefix("http://")) {
+        let slash = rest.find('/')?;
+        &rest[slash..]
+    } else if value.starts_with('/') {
+        value
+    } else {
+        return None;
+    };
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let path = match path.strip_suffix('/') {
+        Some(rest) if !rest.is_empty() => rest,
+        _ => path,
+    };
+    from_endpoint_trash(path)
+}
+
+/// `ROOT/.trash/<relative>`, with a `deleted-<utc>` suffix on the leaf when that name is taken.
+/// Missing parents inside `.trash` are plain directories. Nothing is overwritten.
+fn trash_dest_rel(root: &Path, name: &str, directory: bool) -> io::Result<String> {
+    let (parent_rel, leaf) = match name.rsplit_once('/') {
+        Some((parent, leaf)) => (parent, leaf),
+        None => ("", name),
+    };
+    let trash_parent = if parent_rel.is_empty() { ".trash".to_string() } else { format!(".trash/{parent_rel}") };
+    ensure_parents(root, &format!("{trash_parent}/item"))?;
+    let parent = resolve(root, &trash_parent)?;
+    let chosen = choose_trash_leaf(leaf, directory, &utc_stamp(), |candidate| fs::symlink_metadata(parent.join(candidate)).is_ok())
+        .ok_or_else(|| io::Error::other("the trash folder has no free name"))?;
+    Ok(format!("{trash_parent}/{chosen}"))
+}
+
+fn delete_to_trash(root: &Path, name: &str, path: &Path) -> io::Result<Reply> {
+    if valid_trash(name) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "already in the trash folder; it was not deleted"));
+    }
+    if !valid(name) {
+        return empty(400);
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::other("symlinks are not served"));
+    }
+    let directory = meta.is_dir();
+    if !directory && !meta.is_file() {
+        return Err(io::Error::other("not a file or folder"));
+    }
+    let dest_rel = trash_dest_rel(root, name, directory)?;
+    let dest = resolve(root, &dest_rel)?;
+    if fs::symlink_metadata(&dest).is_ok() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "the destination already exists"));
+    }
+    fs::rename(path, &dest)?;
+    let mut item = serde_json::Map::new();
+    item.insert("trashed".to_string(), serde_json::Value::String(dest_rel));
+    let bytes = serde_json::to_vec(&item).map_err(|error| io::Error::other(error.to_string()))?;
+    Ok((200, String::new(), bytes))
+}
+
+fn move_item(root: &Path, name: &str, path: &Path, destination: Option<&str>) -> io::Result<Reply> {
+    if name == ".trash" {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "cannot move the trash folder"));
+    }
+    let Some(raw) = destination else { return empty(400) };
+    let Some(dest_name) = destination_name(raw) else { return empty(400) };
+    if valid_trash(&dest_name) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "a destination inside the trash folder is refused"));
+    }
+    if !valid(&dest_name) {
+        return empty(400);
+    }
+    if dest_name == name || dest_name.starts_with(&format!("{name}/")) {
+        return Err(io::Error::other("cannot move a path into itself or into its own subfolder"));
+    }
+    let dest = resolve_dest(root, &dest_name)?;
+    if fs::symlink_metadata(&dest).is_ok() {
+        return empty(412);
+    }
+    ensure_parents(root, &dest_name)?;
+    if fs::symlink_metadata(&dest).is_ok() {
+        return empty(412);
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::other("symlinks are not served"));
+    }
+    if !meta.is_file() && !meta.is_dir() {
+        return Err(io::Error::other("not a file or folder"));
+    }
+    fs::rename(path, &dest)?;
+    empty(204)
+}
+
 fn handle(root: &Path, method: &str, uri: &str, headers: &[(String, String)], body: &[u8]) -> io::Result<Reply> {
     let uri = uri.strip_suffix('/').unwrap_or(uri);
     let name = if uri == "/designs" {
         String::new()
     } else {
-        let Some(name) = from_endpoint(uri) else { return empty(400) };
+        let Some(name) = from_endpoint_trash(uri) else { return empty(400) };
         name
     };
+    // Writes into the trash folder are refused. Reading it, moving out of it, and deleting into
+    // it (which is `file.trash`, not a write of the destination) are handled below.
+    if matches!(method, "PUT" | "MKCOL") && valid_trash(&name) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the trash folder is not written"));
+    }
     let path = resolve(root, &name)?;
     let header = |key: &str| headers.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str());
     match method {
@@ -173,14 +286,8 @@ fn handle(root: &Path, method: &str, uri: &str, headers: &[(String, String)], bo
             fs::create_dir(&path)?;
             empty(201)
         }
-        "DELETE" if !name.is_empty() => {
-            if is_real_dir(&path) {
-                fs::remove_dir(&path)?
-            } else {
-                fs::remove_file(&path)?
-            }
-            empty(204)
-        }
+        "DELETE" if !name.is_empty() => delete_to_trash(root, &name, &path),
+        "MOVE" if !name.is_empty() => move_item(root, &name, &path, header("destination")),
         _ => empty(405),
     }
 }
@@ -318,10 +425,17 @@ mod tests {
         assert_eq!(call(&root, "GET", "/designs/Parts/test.sc", &[], b"").2, b"other design");
         assert_eq!(call(&root, "PUT", "/designs/Parts/test.sc", &[("If-None-Match", "*")], b"duplicate").0, 412);
         assert_eq!(fs::read(root.join("Parts/test.sc")).unwrap(), b"other design");
-        assert_eq!(call(&root, "DELETE", "/designs/Parts/test.sc", &[], b"").0, 204);
+        let (removed, _, body) = call(&root, "DELETE", "/designs/Parts/test.sc", &[], b"");
+        assert_eq!(removed, 200);
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains(".trash/Parts/test.sc"), "{text}");
         assert_eq!(call(&root, "GET", "/designs/Parts/test.sc", &[], b"").0, 404);
-        assert_eq!(call(&root, "DELETE", "/designs/Parts/", &[], b"").0, 204);
-        assert!(fs::read_dir(&root).unwrap().next().is_none());
+        assert_eq!(fs::read(root.join(".trash/Parts/test.sc")).unwrap(), b"other design");
+        assert_eq!(call(&root, "DELETE", "/designs/Parts/", &[], b"").0, 200);
+        assert!(!root.join("Parts").exists());
+        assert!(root.join(".trash").is_dir());
+        let listed = String::from_utf8(call(&root, "GET", "/designs/", &[], b"").2).unwrap();
+        assert!(!listed.contains(".trash"), "{listed}");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -392,6 +506,112 @@ mod tests {
             let _ = fs::remove_dir_all(&external);
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_and_trash_keep_every_byte() {
+        let root = root();
+        assert_eq!(call(&root, "PUT", "/designs/Parts/sub/part.sc", &[], b"alpha").0, 201);
+        assert_eq!(call(&root, "MOVE", "/designs/Parts/sub/part.sc", &[("Destination", "/designs/Notes/part.sc")], b"").0, 204);
+        assert!(root.join("Notes").is_dir());
+        assert_eq!(fs::read(root.join("Notes/part.sc")).unwrap(), b"alpha");
+        assert_eq!(call(&root, "GET", "/designs/Parts/sub/part.sc", &[], b"").0, 404);
+        assert_eq!(call(&root, "GET", "/designs/Notes/part.sc", &[], b"").2, b"alpha");
+
+        assert_eq!(call(&root, "PUT", "/designs/Notes/other.sc", &[], b"beta").0, 201);
+        assert_eq!(call(&root, "MOVE", "/designs/Notes/part.sc", &[("Destination", "/designs/Notes/other.sc"), ("Overwrite", "T")], b"").0, 412);
+        assert_eq!(fs::read(root.join("Notes/other.sc")).unwrap(), b"beta");
+        assert_eq!(fs::read(root.join("Notes/part.sc")).unwrap(), b"alpha");
+
+        assert_eq!(call(&root, "MOVE", "/designs/Notes/part.sc", &[("Destination", "/designs/.trash/part.sc")], b"").0, 403);
+        assert!(!root.join(".trash").exists(), "a refused move does not create .trash");
+        assert_eq!(call(&root, "MOVE", "/designs/Notes/part.sc", &[("Destination", "/designs/%2e%2e/x")], b"").0, 400);
+        assert_eq!(call(&root, "MOVE", "/designs/Notes/part.sc", &[("Destination", "/designs/a%2Fx")], b"").0, 400);
+        assert_eq!(call(&root, "MOVE", "/designs/%2e%2e/x", &[("Destination", "/designs/z.sc")], b"").0, 400);
+        assert_eq!(call(&root, "MOVE", "/designs/Notes/part.sc", &[], b"").0, 400);
+        assert!(!root.join("z.sc").exists());
+
+        let absolute = "https://folder.example/designs/Archive/part.sc?x=1#y";
+        assert_eq!(call(&root, "MOVE", "/designs/Notes/part.sc", &[("Destination", absolute)], b"").0, 204);
+        assert_eq!(fs::read(root.join("Archive/part.sc")).unwrap(), b"alpha");
+        assert!(!root.join("Notes/part.sc").exists());
+
+        assert_eq!(call(&root, "MKCOL", "/designs/Box/inner", &[], b"").0, 201);
+        assert_eq!(call(&root, "PUT", "/designs/Box/inner/a.sc", &[], b"box").0, 201);
+        assert_eq!(call(&root, "MOVE", "/designs/Box", &[("Destination", "/designs/Crate")], b"").0, 204);
+        assert_eq!(fs::read(root.join("Crate/inner/a.sc")).unwrap(), b"box");
+        assert!(!root.join("Box").exists());
+        assert_eq!(call(&root, "MOVE", "/designs/Crate", &[("Destination", "/designs/Crate/nested")], b"").0, 409);
+        assert!(!root.join("Crate/nested").exists());
+        assert_eq!(fs::read(root.join("Crate/inner/a.sc")).unwrap(), b"box");
+
+        let (removed, _, body) = call(&root, "DELETE", "/designs/Archive/part.sc", &[], b"");
+        assert_eq!(removed, 200);
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains(".trash/Archive/part.sc"), "{text}");
+        assert_eq!(call(&root, "GET", "/designs/Archive/part.sc", &[], b"").0, 404);
+        assert_eq!(fs::read(root.join(".trash/Archive/part.sc")).unwrap(), b"alpha");
+        let root_list = String::from_utf8(call(&root, "GET", "/designs/", &[], b"").2).unwrap();
+        assert!(!root_list.contains(".trash"), "{root_list}");
+        let trash_list = String::from_utf8(call(&root, "GET", "/designs/.trash/Archive/", &[], b"").2).unwrap();
+        assert!(trash_list.contains("part.sc"), "{trash_list}");
+
+        assert_eq!(call(&root, "PUT", "/designs/Archive/part.sc", &[], b"gamma").0, 201);
+        let (again, _, body) = call(&root, "DELETE", "/designs/Archive/part.sc", &[], b"");
+        assert_eq!(again, 200);
+        let second = String::from_utf8(body).unwrap();
+        assert!(second.contains(".deleted-") && second.contains(".sc"), "{second}");
+        assert_eq!(fs::read(root.join(".trash/Archive/part.sc")).unwrap(), b"alpha");
+        assert_eq!(call(&root, "DELETE", "/designs/.trash/Archive/part.sc", &[], b"").0, 403);
+        assert_eq!(fs::read(root.join(".trash/Archive/part.sc")).unwrap(), b"alpha");
+        assert_eq!(call(&root, "DELETE", "/designs/.trash", &[], b"").0, 403);
+
+        assert_eq!(call(&root, "MOVE", "/designs/.trash/Archive/part.sc", &[("Destination", "/designs/Restored/part.sc")], b"").0, 204);
+        assert_eq!(fs::read(root.join("Restored/part.sc")).unwrap(), b"alpha");
+        assert_eq!(call(&root, "GET", "/designs/.trash/Archive/part.sc", &[], b"").0, 404);
+
+        assert_eq!(call(&root, "PUT", "/designs/.trash/nope.sc", &[], b"no").0, 403);
+        assert_eq!(call(&root, "MKCOL", "/designs/.trash/Made", &[], b"").0, 403);
+        assert!(!root.join(".trash/nope.sc").exists());
+        assert!(!root.join(".trash/Made").exists());
+
+        #[cfg(unix)]
+        {
+            fs::write(root.join("kept.sc"), b"kept").unwrap();
+            std::os::unix::fs::symlink("kept.sc", root.join("link.sc")).unwrap();
+            std::os::unix::fs::symlink(root.join("absent"), root.join("dangling")).unwrap();
+            assert_eq!(call(&root, "MOVE", "/designs/link.sc", &[("Destination", "/designs/moved-link.sc")], b"").0, 409);
+            assert_eq!(call(&root, "DELETE", "/designs/link.sc", &[], b"").0, 409);
+            assert_eq!(fs::read(root.join("kept.sc")).unwrap(), b"kept");
+            assert!(fs::symlink_metadata(root.join("link.sc")).unwrap().file_type().is_symlink());
+            assert_eq!(call(&root, "MOVE", "/designs/Notes/other.sc", &[("Destination", "/designs/dangling")], b"").0, 412);
+            assert_eq!(fs::read(root.join("Notes/other.sc")).unwrap(), b"beta");
+        }
+
+        let mut found = Vec::new();
+        walk(&root, &mut found);
+        for bytes in [b"alpha".as_slice(), b"beta".as_slice(), b"box".as_slice(), b"gamma".as_slice()] {
+            assert!(found.iter().any(|item| item == bytes), "lost {bytes:?}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn walk(dir: &Path, found: &mut Vec<Vec<u8>>) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                walk(&path, found);
+            } else if meta.is_file()
+                && let Ok(bytes) = fs::read(&path)
+            {
+                found.push(bytes);
+            }
+        }
     }
 
     #[test]

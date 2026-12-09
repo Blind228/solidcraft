@@ -13,6 +13,7 @@ if [ "${SOLIDCRAFT_SERVER_FOLDER:-0}" = 1 ]; then
 # nginx decodes and merges dot segments before choosing a location, so an encoded
 # "/designs/%2e%2e/x" would otherwise fall through to the static site. Refuse it here.
 if ($request_uri ~* "^/designs/(.*/)?(\.|%2e)(\.|%2e)(/|%2f|%5c|\?|$)") { return 400; }
+if ($request_uri ~* "^/designs/.*(%2f|%5c|%00)") { return 400; }
 location = /designs { return 308 /designs/; }
 location ^~ /designs/ {
     # Preserve strong content ETags for conditional writes.
@@ -23,6 +24,7 @@ location ^~ /designs/ {
     proxy_pass http://127.0.0.1:8081;
     proxy_http_version 1.0;
     proxy_set_header Connection close;
+    proxy_set_header Destination $http_destination;
     proxy_read_timeout 60s;
     add_header X-Content-Type-Options nosniff always;
 }

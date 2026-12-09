@@ -55,6 +55,21 @@ pub fn endpoint(path: &str) -> Option<String> {
     if !path.is_empty() && !valid(path) {
         return None;
     }
+    encode_endpoint(path)
+}
+
+/// `.trash` itself, or a normal path under it. Only the first segment may be the hidden trash
+/// name; every segment after it has to pass [`valid`]. `foo/.trash` and `.trash/.hidden` do not.
+pub fn valid_trash(path: &str) -> bool {
+    path == ".trash" || path.strip_prefix(".trash/").is_some_and(valid)
+}
+
+/// Percent-encode a trash path onto [`ENDPOINT`]. Listing and restoring use this. Writes do not.
+pub fn endpoint_trash(path: &str) -> Option<String> {
+    if valid_trash(path) { encode_endpoint(path) } else { None }
+}
+
+fn encode_endpoint(path: &str) -> Option<String> {
     let mut out = ENDPOINT.to_string();
     for byte in path.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
@@ -66,9 +81,9 @@ pub fn endpoint(path: &str) -> Option<String> {
     (out.len() <= 6144 + ENDPOINT.len()).then_some(out)
 }
 
-/// Decode one folder URL once, then validate it. An encoded slash or backslash is rejected, so
-/// it cannot become a separator after decoding.
-pub fn from_endpoint(value: &str) -> Option<String> {
+/// Decode one folder URL once. An encoded slash or backslash is rejected, so it cannot become a
+/// separator after decoding. The caller decides which decoded names are acceptable.
+fn decode_endpoint(value: &str) -> Option<String> {
     let encoded = value.strip_prefix(ENDPOINT)?;
     if encoded.len() > 6144 {
         return None;
@@ -88,8 +103,70 @@ pub fn from_endpoint(value: &str) -> Option<String> {
             out.push(byte);
         }
     }
-    let path = String::from_utf8(out).ok()?;
-    valid(&path).then_some(path)
+    String::from_utf8(out).ok()
+}
+
+/// Decode one folder URL once, then validate it.
+pub fn from_endpoint(value: &str) -> Option<String> {
+    decode_endpoint(value).filter(|path| valid(path))
+}
+
+/// [`from_endpoint`], and also a path whose first segment is `.trash`.
+pub fn from_endpoint_trash(value: &str) -> Option<String> {
+    decode_endpoint(value).filter(|path| valid(path) || valid_trash(path))
+}
+
+/// The leaf name of a trash collision: `part.sc` becomes `part.deleted-<stamp>.sc`, a folder or a
+/// name with no extension becomes `Name.deleted-<stamp>`, and the next free name adds `-2`, `-3`.
+pub fn trash_leaf(name: &str, stamp: &str, n: u32, directory: bool) -> String {
+    let suffix = if n <= 1 { format!("deleted-{stamp}") } else { format!("deleted-{stamp}-{n}") };
+    if directory {
+        return format!("{name}.{suffix}");
+    }
+    match name.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < name.len() => format!("{}.{suffix}.{}", &name[..dot], &name[dot + 1..]),
+        _ => format!("{name}.{suffix}"),
+    }
+}
+
+/// The first free trash leaf. `taken` reports a name that is already there, including a dangling link.
+pub fn choose_trash_leaf(name: &str, directory: bool, stamp: &str, taken: impl Fn(&str) -> bool) -> Option<String> {
+    if !taken(name) {
+        return Some(name.to_string());
+    }
+    for n in 1..10_000u32 {
+        let candidate = trash_leaf(name, stamp, n, directory);
+        if !taken(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// `YYYYMMDDTHHMMSSZ` in UTC, with no separators.
+pub fn utc_stamp() -> String {
+    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let days = i64::try_from(seconds / 86_400).unwrap_or(0);
+    let time = seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z", time / 3600, (time % 3600) / 60, time % 60)
+}
+
+/// Howard Hinnant's `civil_from_days`. `days` counts from 1970-01-01.
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = u64::try_from(z - era * 146_097).unwrap_or(0);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let mut year = i64::try_from(yoe).unwrap_or(0) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    (i32::try_from(year).unwrap_or(1970), month as u32, day as u32)
 }
 
 /// A failed precondition on an interactive save is the only answer that offers overwrite.
@@ -148,6 +225,45 @@ mod tests {
         assert!(!valid(&["a"; 33].join("/")));
         assert!(valid(&["a"; 32].join("/")));
         assert!(from_endpoint(&format!("/designs/{}", "a".repeat(6145))).is_none());
+    }
+
+    #[test]
+    fn trash_paths_accept_only_a_leading_trash_segment() {
+        assert!(valid_trash(".trash"));
+        assert!(valid_trash(".trash/Parts/part.sc"));
+        assert!(!valid(".trash"));
+        assert!(!valid(".trash/Parts/part.sc"));
+        for bad in [".trash/.hidden", ".trash/../x", "foo/.trash", ".trash/", ".trash/.", ".trash/a/../b", ""] {
+            assert!(!valid_trash(bad), "{bad}");
+        }
+        let url = endpoint_trash(".trash/Parts/part 1.sc").unwrap();
+        assert_eq!(url, "/designs/.trash/Parts/part%201.sc");
+        assert_eq!(from_endpoint_trash(&url).as_deref(), Some(".trash/Parts/part 1.sc"));
+        assert_eq!(from_endpoint_trash("/designs/.trash").as_deref(), Some(".trash"));
+        assert!(from_endpoint("/designs/.trash").is_none());
+        assert!(from_endpoint("/designs/.trash/Parts/part.sc").is_none());
+        assert!(endpoint(".trash").is_none());
+        assert!(from_endpoint_trash("/designs/.trash/%2e%2e/x").is_none());
+        assert!(from_endpoint_trash("/designs/.trash/a%2Fx").is_none());
+        assert!(endpoint_trash(".trash/.secret").is_none());
+    }
+
+    #[test]
+    fn trash_names_keep_the_extension_and_skip_taken_names() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(10_957), (2000, 1, 1));
+        let stamp = "20261208T201500Z";
+        assert_eq!(trash_leaf("part.sc", stamp, 1, false), "part.deleted-20261208T201500Z.sc");
+        assert_eq!(trash_leaf("a.b.sc", stamp, 1, false), "a.b.deleted-20261208T201500Z.sc");
+        assert_eq!(trash_leaf(".gitignore", stamp, 1, false), ".gitignore.deleted-20261208T201500Z");
+        assert_eq!(trash_leaf("my.folder", stamp, 1, true), "my.folder.deleted-20261208T201500Z");
+        assert_eq!(trash_leaf("part.sc", stamp, 2, false), "part.deleted-20261208T201500Z-2.sc");
+        assert_eq!(choose_trash_leaf("part.sc", false, stamp, |_| false).as_deref(), Some("part.sc"));
+        let taken = |name: &str| name == "part.sc" || name == "part.deleted-20261208T201500Z.sc";
+        assert_eq!(choose_trash_leaf("part.sc", false, stamp, taken).as_deref(), Some("part.deleted-20261208T201500Z-2.sc"));
+        let now = utc_stamp();
+        assert_eq!(now.len(), 16, "{now}");
+        assert!(now.ends_with('Z') && now.as_bytes().get(8) == Some(&b'T'), "{now}");
     }
 
     #[test]
