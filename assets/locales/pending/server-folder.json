@@ -10,7 +10,16 @@
     "web.server.name": "Design name",
     "web.server.refresh": "Refresh",
     "web.server.up": "Up",
-    "web.server.location": "Server folder /{path}"
+    "web.server.location": "Server folder /{path}",
+    "web.server.rename": "Rename",
+    "web.server.move": "Move",
+    "web.server.delete": "Delete",
+    "web.server.trash": "Trash",
+    "web.server.restore": "Restore",
+    "web.server.ok": "OK",
+    "web.server.delete_confirm": "Delete moves this into the trash folder. It is not removed.",
+    "web.server.destination": "Destination",
+    "web.server.new_name": "New name"
   },
   "ar": {
     "web.server.place": "مجلد الخادم",
@@ -23,7 +32,16 @@
     "web.server.name": "اسم التصميم",
     "web.server.refresh": "تحديث",
     "web.server.up": "أعلى",
-    "web.server.location": "مجلد الخادم /{path}"
+    "web.server.location": "مجلد الخادم /{path}",
+    "web.server.rename": "إعادة تسمية",
+    "web.server.move": "نقل",
+    "web.server.delete": "حذف",
+    "web.server.trash": "سلة المحذوفات",
+    "web.server.restore": "استعادة",
+    "web.server.ok": "موافق",
+    "web.server.delete_confirm": "ينقل الحذف هذا العنصر إلى سلة المحذوفات. لا يُزال.",
+    "web.server.destination": "الوجهة",
+    "web.server.new_name": "الاسم الجديد"
   },
   "de": {
     "web.server.place": "Serverordner",
@@ -36,7 +54,16 @@
     "web.server.name": "Designname",
     "web.server.refresh": "Aktualisieren",
     "web.server.up": "Nach oben",
-    "web.server.location": "Serverordner /{path}"
+    "web.server.location": "Serverordner /{path}",
+    "web.server.rename": "Umbenennen",
+    "web.server.move": "Verschieben",
+    "web.server.delete": "Löschen",
+    "web.server.trash": "Papierkorb",
+    "web.server.restore": "Wiederherstellen",
+    "web.server.ok": "OK",
+    "web.server.delete_confirm": "Löschen verschiebt dies in den Papierkorb. Es wird nicht entfernt.",
+    "web.server.destination": "Ziel",
+    "web.server.new_name": "Neuer Name"
   },
   "he": {
     "web.server.place": "תיקיית שרת",
@@ -49,7 +76,16 @@
     "web.server.name": "שם התכנון",
     "web.server.refresh": "רענון",
     "web.server.up": "למעלה",
-    "web.server.location": "תיקיית שרת /{path}"
+    "web.server.location": "תיקיית שרת /{path}",
+    "web.server.rename": "שינוי שם",
+    "web.server.move": "העברה",
+    "web.server.delete": "מחיקה",
+    "web.server.trash": "אשפה",
+    "web.server.restore": "שחזור",
+    "web.server.ok": "אישור",
+    "web.server.delete_confirm": "המחיקה מעבירה את זה לתיקיית האשפה. זה לא מוסר.",
+    "web.server.destination": "יעד",
+    "web.server.new_name": "שם חדש"
   },
   "ja": {
     "web.server.place": "サーバーフォルダー",
@@ -62,7 +98,16 @@
     "web.server.name": "デザイン名",
     "web.server.refresh": "更新",
     "web.server.up": "上へ",
-    "web.server.location": "サーバーフォルダー /{path}"
+    "web.server.location": "サーバーフォルダー /{path}",
+    "web.server.rename": "名前を変更",
+    "web.server.move": "移動",
+    "web.server.delete": "削除",
+    "web.server.trash": "ゴミ箱",
+    "web.server.restore": "復元",
+    "web.server.ok": "OK",
+    "web.server.delete_confirm": "削除するとゴミ箱へ移動します。ファイルは消えません。",
+    "web.server.destination": "移動先",
+    "web.server.new_name": "新しい名前"
   },
   "ko": {
     "web.server.place": "서버 폴더",
@@ -75,7 +120,16 @@
     "web.server.name": "설계 이름",
     "web.server.refresh": "새로 고침",
     "web.server.up": "위로",
-    "web.server.location": "서버 폴더 /{path}"
+    "web.server.location": "서버 폴더 /{path}",
+    "web.server.rename": "이름 바꾸기",
+    "web.server.move": "이동",
+    "web.server.delete": "삭제",
+    "web.server.trash": "휴지통",
+    "web.server.restore": "복원",
+    "web.server.ok": "확인",
+    "web.server.delete_confirm": "삭제하면 휴지통으로 옮겨집니다. 제거되지는 않습니다.",
+    "web.server.destination": "대상",
+    "web.server.new_name": "새 이름"
   },
   "vi": {
     "web.server.place": "Thư mục máy chủ",
@@ -88,7 +142,16 @@
     "web.server.name": "Tên thiết kế",
     "web.server.refresh": "Làm mới",
     "web.server.up": "Lên",
-    "web.server.location": "Thư mục máy chủ /{path}"
+    "web.server.location": "Thư mục máy chủ /{path}",
+    "web.server.rename": "Đổi tên",
+    "web.server.move": "Di chuyển",
+    "web.server.delete": "Xóa",
+    "web.server.trash": "Thùng rác",
+    "web.server.restore": "Khôi phục",
+    "web.server.ok": "OK",
+    "web.server.delete_confirm": "Xóa sẽ chuyển mục này vào thùng rác. Nó không bị xóa hẳn.",
+    "web.server.destination": "Đích",
+    "web.server.new_name": "Tên mới"
   },
   "zh": {
     "web.server.place": "服务器文件夹",
@@ -101,6 +164,15 @@
     "web.server.name": "设计名称",
     "web.server.refresh": "刷新",
     "web.server.up": "上一级",
-    "web.server.location": "服务器文件夹 /{path}"
+    "web.server.location": "服务器文件夹 /{path}",
+    "web.server.rename": "重命名",
+    "web.server.move": "移动",
+    "web.server.delete": "删除",
+    "web.server.trash": "回收站",
+    "web.server.restore": "还原",
+    "web.server.ok": "确定",
+    "web.server.delete_confirm": "删除会把此项移到回收站。它不会被永久移除。",
+    "web.server.destination": "目标",
+    "web.server.new_name": "新名称"
   }
 }

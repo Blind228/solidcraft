@@ -9,7 +9,10 @@ use solidcraft_ui_egui::{FilePickerFuture, SolveApp, open_elsewhere::DiskAnswer,
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
-use super::{ENDPOINT, MAX_LIST_BYTES, MAX_LISTING, PREFIX, endpoint, parse, request_timeout_ms, save_condition, save_conflict, valid};
+use super::{
+    ENDPOINT, MAX_LIST_BYTES, MAX_LISTING, PREFIX, endpoint, endpoint_trash, parse, request_timeout_ms, save_condition, save_conflict, valid,
+    valid_trash,
+};
 use crate::files::{Files, err};
 
 const QUEUE_LIMIT: usize = 16;
@@ -26,8 +29,24 @@ pub struct State {
     conflict: RefCell<Option<String>>,
     conflicts: RefCell<Vec<String>>,
     force: RefCell<Option<String>>,
+    pending: RefCell<Option<Pending>>,
+    confirm_delete: RefCell<Option<String>>,
     queued: Cell<usize>,
     queued_bytes: Cell<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingAction {
+    Rename,
+    Move,
+    Restore,
+}
+
+#[derive(Clone)]
+struct Pending {
+    action: PendingAction,
+    path: String,
+    draft: String,
 }
 
 struct Picker {
@@ -57,6 +76,16 @@ impl State {
 }
 
 async fn request(method: &str, path: &str, bytes: Option<&[u8]>, condition: Option<(&str, &str)>) -> Result<web_sys::Response, String> {
+    request_with(method, path, bytes, condition, &[]).await
+}
+
+async fn request_with(
+    method: &str,
+    path: &str,
+    bytes: Option<&[u8]>,
+    condition: Option<(&str, &str)>,
+    extra: &[(&str, &str)],
+) -> Result<web_sys::Response, String> {
     let options = web_sys::RequestInit::new();
     options.set_method(method);
     options.set_cache(web_sys::RequestCache::NoStore);
@@ -66,6 +95,9 @@ async fn request(method: &str, path: &str, bytes: Option<&[u8]>, condition: Opti
     }
     let headers = web_sys::Headers::new().map_err(err)?;
     if let Some((key, value)) = condition {
+        headers.set(key, value).map_err(err)?;
+    }
+    for (key, value) in extra {
         headers.set(key, value).map_err(err)?;
     }
     options.set_headers(&headers);
@@ -106,7 +138,7 @@ pub fn probe(files: &Rc<Files>) {
 }
 
 fn list(files: &Rc<Files>, directory: &str) {
-    let Some(mut url) = endpoint(directory) else { return };
+    let Some(mut url) = endpoint(directory).or_else(|| endpoint_trash(directory)) else { return };
     if !url.ends_with('/') {
         url.push('/');
     }
@@ -244,6 +276,92 @@ pub async fn put(files: &Files, path: &str, bytes: &[u8], interactive: bool) -> 
     Ok(())
 }
 
+fn clear_edit(files: &Files) {
+    *files.server.pending.borrow_mut() = None;
+    *files.server.confirm_delete.borrow_mut() = None;
+}
+
+fn in_trash(directory: &str) -> bool {
+    directory == ".trash" || directory.starts_with(".trash/")
+}
+
+fn move_request(files: &Rc<Files>, source: &str, dest: &str, directory: &str, what: &str) {
+    if !valid(dest) || valid_trash(dest) {
+        files.say("Invalid server path", true);
+        files.wake();
+        return;
+    }
+    let Some(from) = endpoint(source).or_else(|| endpoint_trash(source)) else {
+        files.say("Invalid server path", true);
+        files.wake();
+        return;
+    };
+    let Some(dest_url) = endpoint(dest) else {
+        files.say("Invalid server path", true);
+        files.wake();
+        return;
+    };
+    let files = files.clone();
+    let (directory, what) = (directory.to_string(), what.to_string());
+    spawn_local(async move {
+        match request_with("MOVE", &from, None, None, &[("Destination", &dest_url)]).await {
+            Ok(response) if response.ok() => {
+                *files.server.pending.borrow_mut() = None;
+                list(&files, &directory);
+            }
+            Ok(response) => files.say(format!("{what}: HTTP {}", response.status()), true),
+            Err(error) => files.say(error, true),
+        }
+        files.wake();
+    });
+}
+
+fn delete_request(files: &Rc<Files>, path: &str, directory: &str) {
+    let Some(url) = endpoint(path) else {
+        files.say("Invalid server path", true);
+        files.wake();
+        return;
+    };
+    let files = files.clone();
+    let directory = directory.to_string();
+    spawn_local(async move {
+        match request("DELETE", &url, None, None).await {
+            Ok(response) if response.ok() => list(&files, &directory),
+            Ok(response) => files.say(format!("Delete: HTTP {}", response.status()), true),
+            Err(error) => files.say(error, true),
+        }
+        files.wake();
+    });
+}
+
+fn submit_pending(files: &Rc<Files>, directory: &str, pending: &Pending) {
+    let draft = pending.draft.trim();
+    let dest = match pending.action {
+        PendingAction::Rename => {
+            if draft.is_empty() || draft.contains('/') || draft.contains('\\') || !valid(draft) {
+                files.say("Invalid server path", true);
+                files.wake();
+                return;
+            }
+            if directory.is_empty() { draft.to_string() } else { format!("{directory}/{draft}") }
+        }
+        PendingAction::Move | PendingAction::Restore => {
+            if !valid(draft) || valid_trash(draft) {
+                files.say("Invalid server path", true);
+                files.wake();
+                return;
+            }
+            draft.to_string()
+        }
+    };
+    let what = match pending.action {
+        PendingAction::Rename => "Rename",
+        PendingAction::Move => "Move",
+        PendingAction::Restore => "Restore",
+    };
+    move_request(files, &pending.path, &dest, directory, what);
+}
+
 pub fn show(files: &Rc<Files>, ctx: &egui::Context) {
     let mut slot = files.server.picker.borrow_mut();
     let Some(picker) = slot.as_mut() else { return };
@@ -285,61 +403,143 @@ pub fn show(files: &Rc<Files>, ctx: &egui::Context) {
                 }
             });
         } else {
+            let in_trash = in_trash(&directory);
+            let entries = files.server.entries.borrow().clone();
             ui.horizontal(|ui| {
                 ui.label(solidcraft_ui_text::format("web.server.location", &[("path", &directory)]));
                 if ui_kit::button(ui, solidcraft_ui_egui::tr!("web.server.up"), ui_kit::Button::Small).clicked() {
                     let parent = directory.rsplit_once('/').map_or("", |(parent, _)| parent);
                     *files.server.directory.borrow_mut() = parent.to_string();
+                    clear_edit(files);
                     list(files, parent);
                 }
                 if ui_kit::button(ui, solidcraft_ui_egui::tr!("web.server.refresh"), ui_kit::Button::Small).clicked() {
                     list(files, &directory);
                 }
-            });
-            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                for (name, folder) in files.server.entries.borrow().iter() {
-                    if !folder && !kept_name(name) {
-                        continue;
-                    }
-                    let label = if *folder { format!("{name}/") } else { name.clone() };
-                    if ui_kit::button(ui, &label, ui_kit::Button::Normal).clicked() {
-                        if *folder {
-                            let path = join(name);
-                            *files.server.directory.borrow_mut() = path.clone();
-                            list(files, &path);
-                        } else if let Some(save) = &mut picker.save {
-                            *save = name.clone();
-                        } else {
-                            selected = super::engine_path(&join(name));
-                        }
-                    }
+                if ui_kit::button(ui, solidcraft_ui_egui::tr!("web.server.trash"), ui_kit::Button::Small).clicked() {
+                    let next = if in_trash { String::new() } else { ".trash".to_string() };
+                    *files.server.directory.borrow_mut() = next.clone();
+                    clear_edit(files);
+                    list(files, &next);
                 }
             });
-            ui.horizontal(|ui| {
-                if ui_kit::button(ui, solidcraft_ui_egui::tr!("web.server.new_folder"), ui_kit::Button::Small).clicked() && valid(&picker.folder) {
-                    let path = join(&picker.folder);
-                    let files = files.clone();
-                    let directory = directory.clone();
-                    spawn_local(async move {
-                        if let Some(url) = endpoint(&path) {
-                            match request("MKCOL", &url, None, None).await {
-                                Ok(response) if response.ok() => list(&files, &directory),
-                                Ok(response) => files.say(format!("New folder: HTTP {}", response.status()), true),
-                                Err(error) => files.say(error, true),
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                for (name, folder) in &entries {
+                    if !in_trash && !folder && !kept_name(name) {
+                        continue;
+                    }
+                    let full = join(name);
+                    let label = if *folder { format!("{name}/") } else { name.clone() };
+                    ui.horizontal(|ui| {
+                        if ui_kit::button(ui, &label, ui_kit::Button::Normal).clicked() {
+                            if *folder {
+                                let path = join(name);
+                                *files.server.directory.borrow_mut() = path.clone();
+                                clear_edit(files);
+                                list(files, &path);
+                            } else if !in_trash {
+                                if let Some(save) = &mut picker.save {
+                                    *save = name.clone();
+                                } else {
+                                    selected = super::engine_path(&join(name));
+                                }
+                            }
+                        }
+                        if in_trash && ui_kit::button(ui, solidcraft_ui_egui::tr!("web.server.restore"), ui_kit::Button::Small).clicked() {
+                            let draft = full.strip_prefix(".trash/").unwrap_or(full.as_str()).to_string();
+                            *files.server.confirm_delete.borrow_mut() = None;
+                            *files.server.pending.borrow_mut() = Some(Pending { action: PendingAction::Restore, path: full.clone(), draft });
+                        } else if !in_trash {
+                            if ui_kit::button(ui, solidcraft_ui_egui::tr!("web.server.rename"), ui_kit::Button::Small).clicked() {
+                                *files.server.confirm_delete.borrow_mut() = None;
+                                *files.server.pending.borrow_mut() =
+                                    Some(Pending { action: PendingAction::Rename, path: full.clone(), draft: name.clone() });
+                            }
+                            if ui_kit::button(ui, solidcraft_ui_egui::tr!("web.server.move"), ui_kit::Button::Small).clicked() {
+                                *files.server.confirm_delete.borrow_mut() = None;
+                                *files.server.pending.borrow_mut() =
+                                    Some(Pending { action: PendingAction::Move, path: full.clone(), draft: full.clone() });
+                            }
+                            if ui_kit::button(ui, solidcraft_ui_egui::tr!("web.server.delete"), ui_kit::Button::Small).clicked() {
+                                *files.server.pending.borrow_mut() = None;
+                                *files.server.confirm_delete.borrow_mut() = Some(full.clone());
                             }
                         }
                     });
-                    picker.folder.clear();
+                    let editing = files.server.pending.borrow().as_ref().is_some_and(|item| item.path == full);
+                    if editing {
+                        let mut submit = false;
+                        let mut cancel = false;
+                        {
+                            let mut slot = files.server.pending.borrow_mut();
+                            if let Some(pending) = slot.as_mut() {
+                                ui.horizontal(|ui| {
+                                    if ui_kit::button(ui, solidcraft_ui_egui::tr!("web.server.ok"), ui_kit::Button::Small).clicked() {
+                                        submit = true;
+                                    }
+                                    if ui_kit::button(ui, solidcraft_ui_egui::tr!("ui.cancel"), ui_kit::Button::Small).clicked() {
+                                        cancel = true;
+                                    }
+                                    let hint = match pending.action {
+                                        PendingAction::Rename => solidcraft_ui_egui::tr!("web.server.new_name"),
+                                        PendingAction::Move | PendingAction::Restore => solidcraft_ui_egui::tr!("web.server.destination"),
+                                    };
+                                    ui_kit::cell_editor(ui, ui.make_persistent_id("server_pending_name"), &mut pending.draft, hint, false);
+                                });
+                            }
+                        }
+                        if cancel {
+                            *files.server.pending.borrow_mut() = None;
+                        } else if submit {
+                            let pending = files.server.pending.borrow().clone();
+                            if let Some(pending) = pending {
+                                submit_pending(files, &directory, &pending);
+                            }
+                        }
+                    }
                 }
-                // The button comes first and keeps its label; the field takes the width that is left.
-                ui_kit::cell_editor(
-                    ui,
-                    ui.make_persistent_id("server_new_folder"),
-                    &mut picker.folder,
-                    solidcraft_ui_egui::tr!("web.server.new_folder"),
-                    false,
-                );
             });
+            let confirm = files.server.confirm_delete.borrow().clone();
+            if let Some(path) = confirm {
+                ui.label(solidcraft_ui_egui::tr!("web.server.delete_confirm"));
+                ui.horizontal(|ui| {
+                    if ui_kit::button(ui, solidcraft_ui_egui::tr!("web.server.ok"), ui_kit::Button::Small).clicked() {
+                        *files.server.confirm_delete.borrow_mut() = None;
+                        delete_request(files, &path, &directory);
+                    }
+                    if ui_kit::button(ui, solidcraft_ui_egui::tr!("ui.cancel"), ui_kit::Button::Small).clicked() {
+                        *files.server.confirm_delete.borrow_mut() = None;
+                    }
+                });
+            }
+            if !in_trash {
+                ui.horizontal(|ui| {
+                    if ui_kit::button(ui, solidcraft_ui_egui::tr!("web.server.new_folder"), ui_kit::Button::Small).clicked() && valid(&picker.folder)
+                    {
+                        let path = join(&picker.folder);
+                        let files = files.clone();
+                        let directory = directory.clone();
+                        spawn_local(async move {
+                            if let Some(url) = endpoint(&path) {
+                                match request("MKCOL", &url, None, None).await {
+                                    Ok(response) if response.ok() => list(&files, &directory),
+                                    Ok(response) => files.say(format!("New folder: HTTP {}", response.status()), true),
+                                    Err(error) => files.say(error, true),
+                                }
+                            }
+                        });
+                        picker.folder.clear();
+                    }
+                    // The button comes first and keeps its label; the field takes the width that is left.
+                    ui_kit::cell_editor(
+                        ui,
+                        ui.make_persistent_id("server_new_folder"),
+                        &mut picker.folder,
+                        solidcraft_ui_egui::tr!("web.server.new_folder"),
+                        false,
+                    );
+                });
+            }
         }
         if let Some(name) = &mut picker.save {
             ui.horizontal(|ui| {
