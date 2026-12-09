@@ -77,7 +77,9 @@ fn template(root: &Path) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Every file under `dir` (but `sw.js`, `build.json` and ON_DEMAND ones) as (URL path relative to `dir`, contents), sorted.
+/// Every file under `dir` (but `sw.js`, `build.json`, precompressed sidecars and ON_DEMAND ones)
+/// as (URL path relative to `dir`, contents), sorted. `.gz` and `.br` are copies of a hashed
+/// file for nginx; the hash in the manifest is of the uncompressed file.
 fn list(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
         let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -85,9 +87,10 @@ fn list(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
             let e = e.map_err(|e| format!("{}: {e}", dir.display()))?;
             let name = format!("{prefix}{}", e.file_name().to_string_lossy());
             let p = e.path();
+            let sidecar = name.ends_with(".gz") || name.ends_with(".br");
             if p.is_dir() {
                 walk(&p, &format!("{name}/"), out)?;
-            } else if name != SW && name != BUILD && !ON_DEMAND.iter().any(|p| name.starts_with(p)) {
+            } else if name != SW && name != BUILD && !sidecar && !ON_DEMAND.iter().any(|p| name.starts_with(p)) {
                 out.push((name, std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?));
             }
         }
@@ -162,6 +165,8 @@ mod tests {
             .and_then(|()| std::fs::write(dir.join("fonts/big.ttf"), "on demand"))
             .and_then(|()| std::fs::write(dir.join("index.html"), "<html>"))
             .and_then(|()| std::fs::write(dir.join("snippets/a.js"), "abc"))
+            .and_then(|()| std::fs::write(dir.join("snippets/a.js.gz"), "gzip-sidecar"))
+            .and_then(|()| std::fs::write(dir.join("app.wasm.br"), "brotli-sidecar"))
             .and_then(|()| std::fs::write(dir.join(SW), "old"));
         assert!(ok.is_ok());
         let (version, n) = generate(&crate::root(), &dir).unwrap_or_default();
@@ -171,6 +176,8 @@ mod tests {
         assert_eq!(build["version"], version.as_str());
         assert_eq!(build["files"][1], json!({ "file": "snippets/a.js", "sha256": sha256(b"abc") }));
         assert_eq!(build["files"][0]["file"], "index.html");
+        let names: Vec<&str> = build["files"].as_array().into_iter().flatten().filter_map(|f| f["file"].as_str()).collect();
+        assert!(!names.iter().any(|n| n.ends_with(".gz") || n.ends_with(".br")), "{names:?}");
     }
 
     #[test]

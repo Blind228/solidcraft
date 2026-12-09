@@ -15,9 +15,12 @@ DATA="$(mktemp -d)"
 PAYLOAD="$(mktemp)"
 HEADERS="$(mktemp)"
 READBACK="$(mktemp)"
+RAW="$(mktemp)"
+BODY="$(mktemp)"
+DECODED="$(mktemp)"
 chmod 777 "$DATA"
 "$RUNTIME" run -d --rm --name "$NAME" --read-only --tmpfs /tmp --cap-drop ALL -p 127.0.0.1::8080 "$IMAGE" >/dev/null
-trap '"$RUNTIME" rm -f "$NAME" >/dev/null 2>&1 || true; rm -rf "$DATA"; rm -f "$PAYLOAD" "$HEADERS" "$READBACK"' EXIT
+trap '"$RUNTIME" rm -f "$NAME" >/dev/null 2>&1 || true; rm -rf "$DATA"; rm -f "$PAYLOAD" "$HEADERS" "$READBACK" "$RAW" "$BODY" "$DECODED"' EXIT
 PORT="$("$RUNTIME" port "$NAME" 8080/tcp | head -n1 | sed 's/.*://')"
 BASE="http://127.0.0.1:$PORT"
 
@@ -31,6 +34,20 @@ fail() { echo "error: $*" >&2; "$RUNTIME" logs "$NAME" >&2 || true; exit 1; }
 # header URL NAME: the value of response header NAME for URL ("" when missing).
 header() { curl -fsI "$1" | tr -d '\r' | awk -v h="$(echo "$2" | tr '[:upper:]' '[:lower:]')" -F': ' 'tolower($1) == h { print $2 }'; }
 
+# header_file FILE NAME: the same, from headers already saved by a GET (HEAD can skip gzip_static).
+header_file() { tr -d '\r' < "$1" | awk -v h="$(echo "$2" | tr '[:upper:]' '[:lower:]')" -F': ' 'tolower($1) == h { print $2; exit }'; }
+
+# decode_br FILE: brotli-decode FILE onto stdout. Needs the brotli CLI or python3's brotli module.
+decode_br() {
+  if command -v brotli >/dev/null 2>&1; then
+    brotli -dc -- "$1"
+  elif python3 -c 'import brotli' >/dev/null 2>&1; then
+    python3 -c 'import sys,brotli; sys.stdout.buffer.write(brotli.decompress(open(sys.argv[1], "rb").read()))' "$1"
+  else
+    fail "need the brotli CLI or python3's brotli module to check Content-Encoding: br"
+  fi
+}
+
 curl -fs "$BASE/" | grep -q 'solidcraft_canvas' || fail "index.html is not the app"
 [ "$(header "$BASE/" Cache-Control)" = no-cache ] || fail "index.html must not be cached"
 [ "$(header "$BASE/sw.js" Cache-Control)" = no-cache ] || fail "sw.js must not be cached"
@@ -41,6 +58,74 @@ WASM="$(curl -fs "$BASE/" | grep -o 'solidcraft-web-[0-9a-f]\{8,16\}_bg\.wasm' |
 [ -n "$WASM" ] || fail "index.html names no wasm"
 [ "$(header "$BASE/$WASM" Content-Type)" = application/wasm ] || fail "$WASM is not served as application/wasm"
 header "$BASE/$WASM" Cache-Control | grep -q immutable || fail "$WASM should be cached as immutable"
+
+# Precompressed hashed wasm. GET, not HEAD: gzip_static does not answer a HEAD the same way.
+# No --compressed, so curl keeps the body encoded and we decode it ourselves.
+curl -fs -D "$HEADERS" -o "$RAW" -H 'Accept-Encoding: identity' "$BASE/$WASM" || fail "plain wasm download failed"
+[ -z "$(header_file "$HEADERS" Content-Encoding)" ] || fail "identity wasm was encoded ($(header_file "$HEADERS" Content-Encoding))"
+[ "$(header_file "$HEADERS" Content-Type)" = application/wasm ] || fail "plain wasm is not application/wasm"
+header_file "$HEADERS" Cache-Control | grep -q immutable || fail "plain wasm should be cached as immutable"
+header_file "$HEADERS" Vary | grep -qi 'Accept-Encoding' || fail "plain wasm missing Vary: Accept-Encoding"
+RAW_SIZE="$(wc -c < "$RAW" | tr -d ' ')"
+[ "$(header_file "$HEADERS" X-Uncompressed-Length)" = "$RAW_SIZE" ] || fail "plain wasm X-Uncompressed-Length is not $RAW_SIZE"
+od -An -tx1 -N4 "$RAW" | tr -d ' \n' | grep -qx '0061736d' || fail "plain wasm magic is wrong"
+
+curl -fs -D "$HEADERS" -o "$BODY" -H 'Accept-Encoding: gzip' "$BASE/$WASM" || fail "gzip wasm download failed"
+[ "$(header_file "$HEADERS" Content-Encoding)" = gzip ] || fail "gzip wasm Content-Encoding is $(header_file "$HEADERS" Content-Encoding)"
+[ "$(header_file "$HEADERS" Content-Type)" = application/wasm ] || fail "gzip wasm is not application/wasm"
+header_file "$HEADERS" Cache-Control | grep -q immutable || fail "gzip wasm should be cached as immutable"
+header_file "$HEADERS" Vary | grep -qi 'Accept-Encoding' || fail "gzip wasm missing Vary: Accept-Encoding"
+[ "$(header_file "$HEADERS" X-Uncompressed-Length)" = "$RAW_SIZE" ] || fail "gzip wasm X-Uncompressed-Length is not $RAW_SIZE"
+gzip -dc "$BODY" > "$DECODED" || fail "gzip wasm did not decompress"
+cmp "$RAW" "$DECODED" || fail "gzip wasm does not decode to the plain file"
+
+curl -fs -D "$HEADERS" -o "$BODY" -H 'Accept-Encoding: br' "$BASE/$WASM" || fail "brotli wasm download failed"
+[ "$(header_file "$HEADERS" Content-Encoding)" = br ] || fail "brotli wasm Content-Encoding is $(header_file "$HEADERS" Content-Encoding)"
+[ "$(header_file "$HEADERS" Content-Type)" = application/wasm ] || fail "brotli wasm is not application/wasm"
+header_file "$HEADERS" Cache-Control | grep -q immutable || fail "brotli wasm should be cached as immutable"
+header_file "$HEADERS" Vary | grep -qi 'Accept-Encoding' || fail "brotli wasm missing Vary: Accept-Encoding"
+[ "$(header_file "$HEADERS" X-Uncompressed-Length)" = "$RAW_SIZE" ] || fail "brotli wasm X-Uncompressed-Length is not $RAW_SIZE"
+decode_br "$BODY" > "$DECODED" || fail "brotli wasm did not decompress"
+cmp "$RAW" "$DECODED" || fail "brotli wasm does not decode to the plain file"
+
+curl -fs -D "$HEADERS" -o "$BODY" -H 'Accept-Encoding: gzip, deflate, br' "$BASE/$WASM" || fail "br-preferred wasm download failed"
+[ "$(header_file "$HEADERS" Content-Encoding)" = br ] || fail "a client that accepts br and gzip was not served br ($(header_file "$HEADERS" Content-Encoding))"
+decode_br "$BODY" > "$DECODED" || fail "preferred brotli wasm did not decompress"
+cmp "$RAW" "$DECODED" || fail "preferred brotli wasm does not decode to the plain file"
+
+code="$(curl -s -o /dev/null -w '%{http_code}' "$BASE/$WASM.br")"
+[ "$code" = 404 ] || fail "direct $WASM.br answers $code, not 404"
+code="$(curl -s -o /dev/null -w '%{http_code}' "$BASE/$WASM.gz")"
+[ "$code" = 404 ] || fail "direct $WASM.gz answers $code, not 404"
+
+# sw.js is not hashed and has no sidecar. Past gzip_min_length it is gzipped on the fly, and a
+# brotli-only client still gets the plain file (this nginx has no brotli encoder).
+curl -fs -o "$RAW" -H 'Accept-Encoding: identity' "$BASE/sw.js" || fail "plain sw.js download failed"
+SW_SIZE="$(wc -c < "$RAW" | tr -d ' ')"
+if [ "$SW_SIZE" -ge 1024 ]; then
+  curl -fs -D "$HEADERS" -o "$BODY" -H 'Accept-Encoding: gzip' "$BASE/sw.js" || fail "gzip sw.js download failed"
+  [ "$(header_file "$HEADERS" Content-Encoding)" = gzip ] || fail "sw.js was not gzipped on the fly"
+  gzip -dc "$BODY" > "$DECODED" || fail "on-the-fly gzip sw.js did not decompress"
+  cmp "$RAW" "$DECODED" || fail "on-the-fly gzip sw.js does not decode to the plain file"
+fi
+curl -fs -D "$HEADERS" -o "$BODY" -H 'Accept-Encoding: br' "$BASE/sw.js" || fail "brotli-only sw.js download failed"
+[ -z "$(header_file "$HEADERS" Content-Encoding)" ] || fail "sw.js claimed $(header_file "$HEADERS" Content-Encoding) without a sidecar"
+cmp "$RAW" "$BODY" || fail "brotli-only sw.js was not the plain file"
+
+JS="$(curl -fs "$BASE/" | grep -o 'solidcraft-web-[0-9a-f]\{8,16\}\.js' | head -n1)"
+if [ -n "$JS" ]; then
+  curl -fs -D "$HEADERS" -o "$RAW" -H 'Accept-Encoding: identity' "$BASE/$JS" || fail "plain $JS download failed"
+  JS_TYPE="$(header_file "$HEADERS" Content-Type)"
+  JS_SIZE="$(wc -c < "$RAW" | tr -d ' ')"
+  curl -fs -D "$HEADERS" -o "$BODY" -H 'Accept-Encoding: br' "$BASE/$JS" || fail "brotli $JS download failed"
+  [ "$(header_file "$HEADERS" Content-Encoding)" = br ] || fail "brotli $JS Content-Encoding is $(header_file "$HEADERS" Content-Encoding)"
+  [ "$(header_file "$HEADERS" Content-Type)" = "$JS_TYPE" ] || fail "brotli $JS type $JS_TYPE changed"
+  [ "$(header_file "$HEADERS" X-Uncompressed-Length)" = "$JS_SIZE" ] || fail "brotli $JS length is not $JS_SIZE"
+  header_file "$HEADERS" Cache-Control | grep -q immutable || fail "brotli $JS should be cached as immutable"
+  decode_br "$BODY" > "$DECODED" || fail "brotli $JS did not decompress"
+  cmp "$RAW" "$DECODED" || fail "brotli $JS does not decode to the plain file"
+fi
+
 [ "$(header "$BASE/manifest.webmanifest" Content-Type)" = application/manifest+json ] || fail "wrong manifest type"
 code="$(curl -s -o /dev/null -w '%{http_code}' "$BASE/no-such-file")"
 [ "$code" = 404 ] || fail "a missing file answers $code, not 404"
@@ -74,6 +159,8 @@ head -c 4096 /dev/zero | tr '\0' x > "$PAYLOAD"
 curl -fs -X PUT --data-binary "@$PAYLOAD" "$BASE/designs/Parts/test.sc" >/dev/null || fail "large PUT failed"
 curl -fs --compressed -D "$HEADERS" -o "$READBACK" "$BASE/designs/Parts/test.sc" || fail "compressed GET failed"
 cmp "$PAYLOAD" "$READBACK" || fail "compressed GET changed the design"
+# The folder proxy turns gzip off. A compressed-looking GET must not be a transformed body.
+[ -z "$(header_file "$HEADERS" Content-Encoding)" ] || fail "/designs was served with Content-Encoding ($(header_file "$HEADERS" Content-Encoding))"
 TAG="$(tr -d '\r' < "$HEADERS" | awk -F': ' 'tolower($1) == "etag" { print $2 }')"
 [ -n "$TAG" ] || fail "compressed GET has no ETag"
 curl -fs -X PUT -H "If-Match: $TAG" --data-binary 'final design' "$BASE/designs/Parts/test.sc" >/dev/null || fail "GET ETag cannot be used for saving"

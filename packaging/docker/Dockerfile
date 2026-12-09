@@ -37,6 +37,16 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM scratch AS site
 COPY --from=build /src/dist/web/ /
 
+# After the site stage, so a CI build that replaces `site` (--build-context site=dist/web)
+# is compressed too. The web-offline hook has already hashed the plain files.
+FROM debian:bookworm-slim AS compress
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends brotli gzip \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=site / /site/
+COPY packaging/docker/precompress.sh /precompress.sh
+RUN sh /precompress.sh /site /asset-lengths.conf
+
 # The folder endpoint is small and independent of the CAD and UI crates. It is built for each
 # target platform. The wasm site above is still built once, and CI can replace that stage.
 FROM rust:${RUST_VERSION}-alpine AS folder
@@ -49,7 +59,8 @@ FROM nginxinc/nginx-unprivileged:1.29-alpine
 COPY --from=folder /src/target/release/solidcraft-web-folder /usr/local/bin/
 COPY packaging/docker/25-server-folder.sh /docker-entrypoint.d/25-server-folder.sh
 COPY packaging/docker/nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=compress /asset-lengths.conf /etc/nginx/asset-lengths.conf
 COPY LICENSE-MIT LICENSE-APACHE NOTICE THIRD-PARTY-LICENSES.txt /usr/share/doc/solidcraft/
-COPY --from=site / /srv/solidcraft/
+COPY --from=compress /site/ /srv/solidcraft/
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s CMD wget -q --spider http://127.0.0.1:8080/ || exit 1
