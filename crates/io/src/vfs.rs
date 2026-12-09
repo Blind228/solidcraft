@@ -1395,6 +1395,28 @@ pub fn trash_entry(path: &str) -> Result<String> {
     }
 }
 
+/// Refuse a destination inside the `.trash` folder of an explicit root of the active scope. Only
+/// [`trash_entry`] puts things there. A path outside any root, and any call with no scope, passes
+/// here; the caller's own checks judge those. Nothing is created or changed.
+pub fn refuse_trash_destination(to: &str) -> Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(scope) = current_scope() else { return Ok(()) };
+        if to.split(['/', '\\']).any(|part| part == "..") {
+            return Err(Error::new(ErrorKind::PermissionDenied, format!("{to}: `..` is not allowed")));
+        }
+        let resolved = resolve_new(std::path::Path::new(to))?;
+        let Some(root) = longest_explicit(&scope, &resolved) else { return Ok(()) };
+        let Ok(rel) = resolved.strip_prefix(root) else { return Ok(()) };
+        if rel_in_trash(rel) {
+            return Err(Error::new(ErrorKind::PermissionDenied, format!("{to}: a destination inside the trash folder is refused; use file.trash")));
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = to;
+    Ok(())
+}
+
 /// The leaf name of a trash collision: `part.sc` becomes `part.deleted-<stamp>.sc`, a folder or a
 /// name with no extension becomes `Name.deleted-<stamp>`, and the next free name adds `-2`, `-3`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -2646,6 +2668,28 @@ mod tests {
     /// `.trash` gains a timestamp suffix. Restoring is a move out of `.trash`. With no scope,
     /// trash refuses and a caller's own rename still works.
     #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_trash_entry_may_fill_the_trash_folder() {
+        let base = super::temp_dir().join(format!("solidcraft-vfs-trash-dest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join(".trash/sub")).unwrap();
+        std::fs::create_dir_all(root.join("Parts")).unwrap();
+        let s = |path: std::path::PathBuf| path.to_string_lossy().into_owned();
+        // No scope: nothing to judge.
+        assert!(super::refuse_trash_destination(&s(root.join(".trash/x.sc"))).is_ok());
+        super::scoped(Some(super::PathScope::new([root.clone()])), || {
+            for bad in [".trash/x.sc", ".trash/sub/x.sc", ".trash/new/deeper/x.sc", ".trash"] {
+                let err = super::refuse_trash_destination(&s(root.join(bad))).unwrap_err();
+                assert!(err.to_string().contains("trash"), "{bad}: {err}");
+            }
+            assert!(super::refuse_trash_destination(&s(root.join("Parts/x.sc"))).is_ok());
+            assert!(super::refuse_trash_destination(&s(root.join("Parts/.trash/x.sc"))).is_ok());
+            assert!(super::refuse_trash_destination(&s(root.join("x/../.trash/x.sc"))).is_err());
+        });
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn move_rename_and_trash_stay_inside_an_explicit_root() {
         struct Remove<'a>(&'a std::path::Path);

@@ -178,6 +178,8 @@ fn transfer(s: &mut Session, p: &Value, moving: bool) -> Result<Value> {
         let extensions = solidcraft_io::DESIGN_EXTS.iter().copied().chain(["json"]).map(|ext| format!(".{ext}")).collect::<Vec<_>>().join(", ");
         return Err(bad("", format!("Keep a supported design extension ({extensions})")));
     }
+    // Only file.trash fills the trash folder: a copy or move into it is refused like file.move's {from, to} form.
+    solidcraft_io::vfs::refuse_trash_destination(destination).map_err(|e| EngineError::Other(format!("File operation failed: {e}")))?;
     solidcraft_io::vfs::check(destination).map_err(|e| EngineError::Other(format!("File operation failed: {e}")))?;
     let original = solidcraft_io::vfs::read(path, solidcraft_io::MAX_DESIGN_BYTES).map_err(|e| EngineError::Other(e.to_string()))?;
     // Validate before a filesystem mutation, and keep external component links pointing
@@ -265,6 +267,30 @@ mod tests {
     }
     fn session() -> Session {
         Session::new(solidcraft_doc::Document::new("Unsaved"))
+    }
+
+    #[test]
+    fn design_library_move_and_copy_never_land_in_the_trash_folder() {
+        let f = Fixture::new();
+        let part = f.design("Part.sc");
+        std::fs::create_dir_all(f.0.join(".trash/sub")).unwrap();
+        let (part, trash) = (part.to_string_lossy().into_owned(), f.0.join(".trash"));
+        let scope = solidcraft_io::vfs::PathScope::new([f.0.clone()]);
+        solidcraft_io::vfs::scoped(Some(scope), || {
+            for (command, to) in
+                [("file.move", "Part.sc"), ("file.copy", "Part.sc"), ("file.move", "sub/Part.sc"), ("file.move", "new/deeper/Part.sc")]
+            {
+                let destination = trash.join(to).to_string_lossy().into_owned();
+                let err = session().execute(command, &json!({"path": &part, "destination": &destination})).unwrap_err().to_string();
+                assert!(err.contains("trash"), "{command} {to}: {err}");
+                assert!(std::path::Path::new(&part).is_file(), "the source stays");
+                assert!(!std::path::Path::new(&destination).exists(), "nothing lands in the trash");
+            }
+            assert!(!trash.join("new").exists(), "no parent folder is created in the trash");
+            let other = f.0.join("Other.sc").to_string_lossy().into_owned();
+            session().execute("file.move", &json!({"path": &part, "destination": &other})).unwrap();
+            assert!(std::path::Path::new(&other).is_file() && !std::path::Path::new(&part).exists());
+        });
     }
 
     #[test]
