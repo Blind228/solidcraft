@@ -24,6 +24,10 @@ pub struct NewDesignParams {
     /// design tabs has them: the command line and headless servers refuse it. Default: false.
     #[serde(default)]
     pub new_tab: Option<bool>,
+    /// In an agent session (a headless server with allowed folders): true replaces the open design
+    /// even when it has unsaved changes. Default: false, which refuses and names the unsaved design.
+    #[serde(default)]
+    pub discard_unsaved: Option<bool>,
 }
 
 /// What `file.new` returns.

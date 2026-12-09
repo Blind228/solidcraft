@@ -66,7 +66,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&NEW_DESIGN_CONTRACT)
         .output(output_schema_for::<NewDesignResult>)
-        .params("name?; new_tab?: bool (true opens the design in a tab of its own after the active one and shows it, so the design that was open stays open and every later command acts on the new one; default false: the active design is replaced; the desktop window only) → name, document_id (with new_tab)"),
+        .params("name?; discard_unsaved?: bool (an agent session with unsaved changes refuses to replace the design unless true; default false); new_tab?: bool (true opens the design in a tab of its own after the active one and shows it, so the design that was open stays open and every later command acts on the new one; default false: the active design is replaced; the desktop window only) → name, document_id (with new_tab)"),
     CommandSpec::new("doc.open", "Open", crate::checked!("doc.open", open)).any_part()
         .icon("open")
         .key("Ctrl+O")
@@ -74,7 +74,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&OPEN_CONTRACT)
         .output(output_schema_for::<OpenResult>)
         .params(concat!(
-            "path: .sc design, a .scprt part or .scasm assembly (the same design file under another name; or a .solidcraft design from an earlier release), a .scdwg drawing file (opens the design it draws with the drawing open, as drawing.open_file; the reply's drawing_file names it), .dxf/.svg drawing (opens as a new, unsaved design with an XY sketch, using sketch.insert_dxf/sketch.insert_svg units and defaults), or a .step/.stp/.igs/.fcstd/.3dm/.3mf/.stl/.obj/.glb/.gltf/.kicad_pro/.kicad_pcb file (STEP, IGES, FreeCAD, Rhino, 3MF, STL, OBJ, glTF or KiCad PCB; opens as a new design holding the file as a component named after it, as file.insert_step and file.insert_mesh make), or a .ply/.pcd/.e57/.xyz/.pts/.asc point cloud (opens as a new design holding it, as pointcloud.insert makes; its `units` and `max_points` as there); ",
+            "discard_unsaved?: bool (an agent session whose open design has unsaved changes refuses to replace it unless true; default false); path: .sc design, a .scprt part or .scasm assembly (the same design file under another name; or a .solidcraft design from an earlier release), a .scdwg drawing file (opens the design it draws with the drawing open, as drawing.open_file; the reply's drawing_file names it), .dxf/.svg drawing (opens as a new, unsaved design with an XY sketch, using sketch.insert_dxf/sketch.insert_svg units and defaults), or a .step/.stp/.igs/.fcstd/.3dm/.3mf/.stl/.obj/.glb/.gltf/.kicad_pro/.kicad_pcb file (STEP, IGES, FreeCAD, Rhino, 3MF, STL, OBJ, glTF or KiCad PCB; opens as a new design holding the file as a component named after it, as file.insert_step and file.insert_mesh make), or a .ply/.pcd/.e57/.xyz/.pts/.asc point cloud (opens as a new design holding it, as pointcloud.insert makes; its `units` and `max_points` as there); ",
             "new_tab?: bool (true opens the file in a tab of its own after the active one and shows it, even when the active design is empty, so the design that was open stays open; default false: a design that is not empty is kept in its tab and the file gets one, an empty one is replaced; a design already open in a tab is shown instead; a person in the middle of a dialog or tool at the window gets the tab behind the active one, so check document.list; the desktop window only); ",
             "tab?: whole number (the desktop app: open it as a design in a new tab at this place among the tabs, 0 the first, past the last at the end, never in place of the design shown; a design already open shows its tab instead; given with `new_tab`, the place wins; elsewhere ignored); ",
             "up?: z|y for a STEP, IGES, FreeCAD, Rhino or glTF file (see file.insert_step and file.insert_mesh); ",
@@ -252,7 +252,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&RECOVER_CONTRACT)
         .output(output_schema_for::<RecoverResult>)
-        .params("id (from doc.recovery_list); dir?; discard?: bool (delete the entry once open); linked_bodies?: all|folder (a design saved without the bodies of its linked designs, whose copy lacks a link's bodies: which linked design files are read for them, as doc.open's `linked_bodies`; default all) — opens it with its file path, unsaved; → warnings name each link not read"),
+        .params("id (from doc.recovery_list); dir?; discard?: bool (delete the entry once open); discard_unsaved?: bool (an agent session whose open design has unsaved changes refuses to replace it unless true; default false); linked_bodies?: all|folder (a design saved without the bodies of its linked designs, whose copy lacks a link's bodies: which linked design files are read for them, as doc.open's `linked_bodies`; default all) — opens it with its file path, unsaved; → warnings name each link not read"),
     CommandSpec::new("doc.recovery_discard", "Discard Recovered Design", crate::checked!("doc.recovery_discard", recovery_discard))
         .any_part()
         .icon("delete")
@@ -487,12 +487,33 @@ fn clear_import_cache(_: &mut Session, _: &Value) -> Result<Value> {
 /// Why `new_tab` is refused where there is one design and no tab strip.
 const NEW_TAB_NEEDS_TABS: &str = "`new_tab` needs the desktop window, which has design tabs; this host holds one design";
 
+/// A command that replaces the design open in an agent's session (a scope is active: the headless
+/// MCP server) refuses while that design has unsaved changes, unless the call passes
+/// `discard_unsaved: true`. Another client's unsaved work is never replaced silently. The desktop
+/// window asks the person itself and runs without a scope, so it is not affected.
+pub(crate) fn refuse_unsaved_replace(s: &Session, p: &Value, cmd: &str) -> Result<()> {
+    if solidcraft_io::vfs::current_scope().is_none() || p.get("discard_unsaved").and_then(Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    if !s.is_dirty() || s.unchanged_import() {
+        return Ok(());
+    }
+    let which = match s.path.as_deref() {
+        Some(path) => path.to_string(),
+        None => format!("\"{}\" (not saved to a file yet)", s.doc.name),
+    };
+    Err(EngineError::Other(format!(
+        "{cmd}: the open design has unsaved changes: {which}; save it first (file.save or file.save_as), or pass `discard_unsaved: true` to replace it"
+    )))
+}
+
 fn new_doc(s: &mut Session, p: &Value) -> Result<Value> {
     // The desktop window opens the tab and takes the option off before this runs, so a design
     // that is not in a tab strip (a command line, a headless server) is the one that gets here.
     if p.get("new_tab").and_then(Value::as_bool) == Some(true) {
         return Err(bad("file.new", NEW_TAB_NEEDS_TABS));
     }
+    refuse_unsaved_replace(s, p, "file.new")?;
     let name = str_(p, "name").unwrap_or("Untitled");
     s.replace_design(Session::new(Document::new(name)));
     // A name given here is the user's own, so Save As keeps it (#4907); "Untitled" is none.
@@ -2350,6 +2371,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("new_tab").and_then(Value::as_bool) == Some(true) {
         return Err(bad("doc.open", NEW_TAB_NEEDS_TABS));
     }
+    refuse_unsaved_replace(s, p, "doc.open")?;
     let path = path_arg(p, "doc.open")?;
     if p.get("body_index").is_some_and(|v| !v.is_null())
         && (!solidcraft_io::StepReader::SolidCraft.supports_body_selection(path) || str_(p, "format").is_some())
@@ -5622,6 +5644,7 @@ fn recovery_list(_s: &mut Session, p: &Value) -> Result<Value> {
 
 fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "doc.recover";
+    refuse_unsaved_replace(s, p, cmd)?;
     let dir = recovery_dir(p, cmd)?;
     let id = str_(p, "id").ok_or_else(|| bad(cmd, "`id` is required (see doc.recovery_list)"))?;
     let which = super::component_link::LinkedRead::read(p, cmd)?;

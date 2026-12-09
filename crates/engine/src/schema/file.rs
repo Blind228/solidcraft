@@ -1210,6 +1210,10 @@ fn kicad_representation_schema(_: &mut SchemaGenerator) -> Schema {
 pub struct OpenParams {
     /// The file to open; the kind of file is read from its extension.
     pub path: OpenPath,
+    /// In an agent session (a headless server with allowed folders): true replaces the open design
+    /// even when it has unsaved changes. Default: false, which refuses and names the unsaved design.
+    #[serde(default)]
+    pub discard_unsaved: Option<bool>,
     /// true opens the file in a tab of its own, after the active one, and shows it, even when the
     /// active design is empty: the design that was open stays open, as it was. A design that is
     /// already open in a tab is shown instead, as the same file opened twice is. A person at the
@@ -1688,6 +1692,10 @@ pub struct RecoverParams {
     /// Delete the entry once the design is open. Default: false.
     #[serde(default)]
     pub discard: Option<bool>,
+    /// In an agent session (a headless server with allowed folders): true replaces the open design
+    /// even when it has unsaved changes. Default: false, which refuses and names the unsaved design.
+    #[serde(default)]
+    pub discard_unsaved: Option<bool>,
     /// For a design saved without the bodies of its linked designs, whose copy lacks the bodies
     /// of a link: which linked design files are read for them, as `doc.open`'s `linked_bodies`.
     /// `all` (the default): every link's file the caller may read. `folder`: only files in the

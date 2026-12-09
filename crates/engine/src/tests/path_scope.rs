@@ -408,3 +408,60 @@ fn an_agent_session_keeps_its_open_design() {
     });
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Replacing the design open in an agent's session needs `discard_unsaved: true` while that
+/// design has unsaved changes. The error names the unsaved design. The desktop window has no
+/// scope and is not refused.
+#[test]
+fn an_agent_session_refuses_to_replace_unsaved_work() {
+    let base = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-path-scope-unsaved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let at = |f: &str| root.join(f).to_string_lossy().into_owned();
+    let again = at("again.sc");
+    std::fs::write(&again, b"part-bytes").unwrap();
+    let design = solidcraft_io::write_design(&solidcraft_doc::Document::new("Other")).unwrap();
+    std::fs::write(at("other.sc"), &design).unwrap();
+    let mut s = Session::new(solidcraft_doc::Document::new("again"));
+    s.path = Some(again.clone());
+
+    scoped(Some(PathScope::new([root.clone()])), || {
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        assert!(s.is_dirty());
+        let before = s.doc.features.len();
+        for (command, params) in [
+            ("file.new", json!({})),
+            ("doc.open", json!({"path": at("other.sc")})),
+            ("doc.open", json!({"path": at("other.sc"), "discard_unsaved": false})),
+            ("doc.recover", json!({"id": "missing"})),
+        ] {
+            let err = s.execute(command, &params).unwrap_err().to_string();
+            assert!(err.contains("unsaved changes") && err.contains(&again) && err.contains("discard_unsaved"), "{command}: {err}");
+            assert_eq!(s.doc.features.len(), before, "{command} left the design alone");
+            assert_eq!(s.path.as_deref(), Some(again.as_str()));
+        }
+        // An unsaved design with no file is named instead.
+        let mut fresh = Session::new(solidcraft_doc::Document::new("Sketchpad"));
+        fresh.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let err = fresh.execute("file.new", &json!({})).unwrap_err().to_string();
+        assert!(err.contains("Sketchpad") && err.contains("not saved to a file yet"), "{err}");
+        // Saving it lifts the guard; so does an explicit discard.
+        s.execute("file.save", &json!({})).unwrap();
+        assert!(!s.is_dirty());
+        s.execute("doc.open", &json!({"path": at("other.sc")})).unwrap();
+        assert_eq!(s.doc.name, "Other");
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("file.new", &json!({"discard_unsaved": true})).unwrap();
+        assert!(s.doc.features.is_empty());
+        fresh.execute("doc.open", &json!({"path": at("other.sc"), "discard_unsaved": true})).unwrap();
+        assert_eq!(fresh.doc.name, "Other");
+    });
+
+    // Without a scope (the desktop window, which asks the person) nothing is refused.
+    let mut loose = Session::default();
+    loose.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    loose.execute("file.new", &json!({})).unwrap();
+    assert!(loose.doc.features.is_empty());
+    let _ = std::fs::remove_dir_all(&base);
+}
