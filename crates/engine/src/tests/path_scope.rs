@@ -190,3 +190,160 @@ fn a_designs_font_file_stays_inside_the_agents_folders() {
     });
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// `file.move`, `file.rename`, and `file.trash` stay inside an agent's allowed folders. A refused
+/// call creates nothing and deletes nothing. With no scope, trash of anything that is not a design
+/// file is refused rather than deleted.
+#[test]
+fn move_rename_and_trash_stay_inside_the_agents_folders() {
+    let base = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-path-scope-move-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (root, out) = (base.join("root"), base.join("out"));
+    std::fs::create_dir_all(root.join("Parts/sub")).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    let at = |d: &std::path::Path, f: &str| d.join(f).to_string_lossy().into_owned();
+    std::fs::write(root.join("Parts/sub/part.sc"), b"part-bytes").unwrap();
+    std::fs::write(root.join("note.txt"), b"note").unwrap();
+    let part = at(&root, "Parts/sub/part.sc");
+    let note = at(&root, "note.txt");
+    let mut s = Session { path: Some(part.clone()), ..Default::default() };
+
+    let err = s.execute("file.trash", &json!({"path": &note})).unwrap_err().to_string();
+    assert!(err.contains("trash needs an allowed folder, start with --allow-path"), "{err}");
+    assert_eq!(std::fs::read(&note).unwrap(), b"note");
+    let err = s.execute("file.trash", &json!({"path": at(&root, "Parts")})).unwrap_err().to_string();
+    assert!(err.contains("trash needs an allowed folder, start with --allow-path"), "{err}");
+    assert!(root.join("Parts").is_dir());
+    assert!(s.execute("file.move", &json!({"from": &note, "to": at(&root, "missing/note.txt")})).is_err());
+    assert!(!root.join("missing").exists());
+    assert_eq!(std::fs::read(&note).unwrap(), b"note");
+    let both = s
+        .execute("file.move", &json!({"from": &note, "to": at(&root, "x.txt"), "path": &note, "destination": at(&root, "y.txt")}))
+        .unwrap_err()
+        .to_string();
+    assert!(both.contains("not both"), "{both}");
+    assert!(!root.join("x.txt").exists() && !root.join("y.txt").exists());
+
+    scoped(Some(PathScope::new([root.clone()])), || {
+        let moved = s.execute("file.move", &json!({"from": &note, "to": at(&root, "notes/note.txt")})).unwrap();
+        assert_eq!(moved["from"], json!(note));
+        assert_eq!(moved["to"], json!(at(&root, "notes/note.txt")));
+        assert_eq!(moved["path"], json!(note));
+        assert_eq!(moved["destination"], json!(at(&root, "notes/note.txt")));
+        assert_eq!(std::fs::read(root.join("notes/note.txt")).unwrap(), b"note");
+        s.execute("file.move", &json!({"from": at(&root, "notes/note.txt"), "to": &note})).unwrap();
+
+        let renamed = s.execute("file.rename", &json!({"path": &part, "name": "renamed.sc"})).unwrap();
+        let renamed_to = at(&root, "Parts/sub/renamed.sc");
+        assert_eq!(renamed["from"], json!(part));
+        assert_eq!(renamed["to"], json!(renamed_to));
+        assert_eq!(s.path.as_deref(), Some(renamed_to.as_str()));
+        assert_eq!(std::fs::read(&renamed_to).unwrap(), b"part-bytes");
+        let slash = s.execute("file.rename", &json!({"path": &renamed_to, "name": "a/b"})).unwrap_err().to_string();
+        assert!(slash.contains("no /") || slash.contains("same folder"), "{slash}");
+        assert!(root.join("Parts/sub/renamed.sc").is_file());
+        s.execute("file.rename", &json!({"path": &renamed_to, "name": "part.sc"})).unwrap();
+        assert_eq!(s.path.as_deref(), Some(part.as_str()));
+
+        let archive = at(&root, "Archive");
+        s.execute("file.move", &json!({"from": at(&root, "Parts"), "to": &archive})).unwrap();
+        assert_eq!(s.path.as_deref(), Some(at(&root, "Archive/sub/part.sc").as_str()));
+        assert_eq!(std::fs::read(root.join("Archive/sub/part.sc")).unwrap(), b"part-bytes");
+        s.execute("file.move", &json!({"from": &archive, "to": at(&root, "Parts")})).unwrap();
+        assert_eq!(s.path.as_deref(), Some(part.as_str()));
+
+        let escaped = at(&root, "../out/escaped.txt");
+        let err = s.execute("file.move", &json!({"from": &note, "to": &escaped})).unwrap_err().to_string();
+        assert!(err.contains(".."), "{err}");
+        assert!(!out.join("escaped.txt").exists());
+        assert_eq!(std::fs::read(&note).unwrap(), b"note");
+        std::fs::write(out.join("outside.txt"), b"out").unwrap();
+        let err = s.execute("file.move", &json!({"from": at(&out, "outside.txt"), "to": at(&root, "outside.txt")})).unwrap_err().to_string();
+        assert!(err.contains("outside"), "{err}");
+        assert_eq!(std::fs::read(out.join("outside.txt")).unwrap(), b"out");
+        assert!(!root.join("outside.txt").exists());
+
+        std::fs::write(root.join("kept.txt"), b"kept").unwrap();
+        let err = s.execute("file.move", &json!({"from": &note, "to": at(&root, "kept.txt")})).unwrap_err().to_string();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(std::fs::read(&note).unwrap(), b"note");
+        assert_eq!(std::fs::read(root.join("kept.txt")).unwrap(), b"kept");
+
+        let err = s.execute("file.move", &json!({"from": at(&root, "Parts"), "to": at(&root, "Parts/nested")})).unwrap_err().to_string();
+        assert!(err.contains("into itself"), "{err}");
+        assert!(!root.join("Parts/nested").exists());
+        let err = s.execute("file.move", &json!({"from": root.to_string_lossy(), "to": at(&root, "renamed-root")})).unwrap_err().to_string();
+        assert!(err.contains("cannot move an allowed folder"), "{err}");
+        let err = s.execute("file.move", &json!({"from": &note, "to": at(&root, ".trash/note.txt")})).unwrap_err().to_string();
+        assert!(err.contains("trash folder"), "{err}");
+        assert!(!root.join(".trash").exists(), "a refused move does not create .trash");
+
+        let trashed = s.execute("file.trash", &json!({"path": &part})).unwrap();
+        let trashed_to = trashed["to"].as_str().unwrap().to_string();
+        assert!(trashed_to.ends_with(".trash/Parts/sub/part.sc"), "{trashed_to}");
+        assert_eq!(trashed["from"], json!(part));
+        assert_eq!(trashed["trashed"], json!(true));
+        assert_eq!(std::fs::read(&trashed_to).unwrap(), b"part-bytes");
+        assert_eq!(s.path.as_deref(), Some(trashed_to.as_str()));
+        std::fs::write(&part, b"again").unwrap();
+        let second = s.execute("file.trash", &json!({"path": &part})).unwrap();
+        let second_to = second["to"].as_str().unwrap().to_string();
+        assert!(second_to.contains(".deleted-") && second_to.ends_with(".sc"), "{second_to}");
+        assert_eq!(std::fs::read(&trashed_to).unwrap(), b"part-bytes");
+        assert_eq!(std::fs::read(&second_to).unwrap(), b"again");
+        let err = s.execute("file.trash", &json!({"path": &trashed_to})).unwrap_err().to_string();
+        assert!(err.contains("already in the trash"), "{err}");
+        assert_eq!(std::fs::read(&trashed_to).unwrap(), b"part-bytes");
+        let err = s.execute("file.trash", &json!({"path": at(&root, ".trash")})).unwrap_err().to_string();
+        assert!(err.contains("trash"), "{err}");
+
+        let restored = at(&root, "Parts/sub/restored.sc");
+        s.execute("file.move", &json!({"from": &trashed_to, "to": &restored})).unwrap();
+        assert_eq!(std::fs::read(&restored).unwrap(), b"part-bytes");
+        assert!(!std::path::Path::new(&trashed_to).exists());
+        assert_eq!(s.path.as_deref(), Some(restored.as_str()));
+    });
+
+    let hidden = PathScope::new([root.clone()]).without_hidden();
+    std::fs::write(root.join(".secret"), b"secret").unwrap();
+    std::fs::create_dir_all(root.join(".trash")).unwrap();
+    std::fs::write(root.join(".trash/hidden.sc"), b"hidden-bytes").unwrap();
+    scoped(Some(hidden), || {
+        let err = s.execute("file.move", &json!({"from": at(&root, ".secret"), "to": at(&root, "secret.txt")})).unwrap_err().to_string();
+        assert!(err.contains("outside") || err.contains("hidden"), "{err}");
+        assert_eq!(std::fs::read(root.join(".secret")).unwrap(), b"secret");
+        s.execute("file.move", &json!({"from": at(&root, ".trash/hidden.sc"), "to": at(&root, "hidden-restored.sc")})).unwrap();
+        assert_eq!(std::fs::read(root.join("hidden-restored.sc")).unwrap(), b"hidden-bytes");
+    });
+
+    #[cfg(unix)]
+    {
+        std::fs::write(root.join("target.sc"), b"target").unwrap();
+        std::os::unix::fs::symlink("target.sc", root.join("link.sc")).unwrap();
+        std::os::unix::fs::symlink(&out, root.join("escape")).unwrap();
+        std::os::unix::fs::symlink(root.join("missing-target"), root.join("dangling")).unwrap();
+        scoped(Some(PathScope::new([root.clone()])), || {
+            let err = s.execute("file.move", &json!({"from": at(&root, "link.sc"), "to": at(&root, "moved-link.sc")})).unwrap_err().to_string();
+            assert!(err.contains("symbolic link"), "{err}");
+            assert_eq!(std::fs::read(root.join("target.sc")).unwrap(), b"target");
+            let err = s.execute("file.move", &json!({"from": &note, "to": at(&root, "dangling")})).unwrap_err().to_string();
+            assert!(err.contains("already exists"), "{err}");
+            assert_eq!(std::fs::read(&note).unwrap(), b"note");
+            let err = s.execute("file.move", &json!({"from": &note, "to": at(&root, "escape/out.txt")})).unwrap_err().to_string();
+            assert!(err.contains("symbolic link") || err.contains("outside"), "{err}");
+            assert!(!out.join("out.txt").exists());
+        });
+    }
+
+    let design = PathScope::new([]).with_design_folder(&root);
+    scoped(Some(design), || {
+        let err = s.execute("file.move", &json!({"from": &note, "to": at(&root, "only-design/note.txt")})).unwrap_err().to_string();
+        assert!(err.contains("outside") || err.contains("folder does not exist"), "{err}");
+        assert!(!root.join("only-design").exists());
+        let err = s.execute("file.trash", &json!({"path": &note})).unwrap_err().to_string();
+        assert!(err.contains("outside") || err.contains("allow-path") || err.contains("allowed folder"), "{err}");
+    });
+    assert_eq!(std::fs::read(&note).unwrap(), b"note");
+    assert!(solidcraft_io::vfs::current_scope().is_none());
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -26,14 +26,21 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&TRANSFER_CONTRACT)
         .output(output_schema_for::<FileTransferResult>)
-        .params("path, destination; also renames; refuses the current design or its linked files; never replaces an existing file → {path, destination, warnings?}: warnings names each design in the file's old folder, or the folder above it, whose link to the file is now missing, and reports an incomplete link check"),
+        .params(concat!(
+            "path, destination (a saved design: rebases links, refuses the open design and files it links) ",
+            "or from, to (any file or folder: rename on the same filesystem, never overwrites, missing parents created inside an --allow-path folder, the open design's path follows the move); ",
+            "give one pair, not both; a destination inside .trash is refused → {path, destination, warnings?, from?, to?}",
+        )),
     CommandSpec::new("file.trash", "Move Design File to Trash", crate::checked!("file.trash", trash))
         .icon("delete")
         .noundo()
         .doc_only()
         .contract(&TRASH_CONTRACT)
         .output(output_schema_for::<FileTrashResult>)
-        .params("path; refuses the current design or its linked files; system Trash only, never permanent deletion"),
+        .params(concat!(
+            "path; with an allowed folder (--allow-path) moves the file or folder to ROOT/.trash/RELATIVE and returns {from, to, path, trashed}; ",
+            "with no allowed folder a design file still goes to the system Trash (and the open design is refused) and anything else is refused; never a permanent delete",
+        )),
 ];
 
 /// One of the two path parameters. The command is not named here: the engine names the one that
@@ -198,23 +205,34 @@ fn transfer(s: &mut Session, p: &Value, moving: bool) -> Result<Value> {
     if let Some(linking) = linking {
         warnings.extend(broken_link_warnings(linking, path));
     }
-    let reply = FileTransferResult { path: path.into(), destination: destination.into(), warnings, param_warnings: Vec::new() };
+    let reply = FileTransferResult { path: path.into(), destination: destination.into(), from: None, to: None, warnings, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     transfer(s, p, false)
 }
 fn move_file(s: &mut Session, p: &Value) -> Result<Value> {
+    let general = p.get("from").is_some() || p.get("to").is_some();
+    let design = p.get("path").is_some() || p.get("destination").is_some();
+    if general {
+        if design {
+            return Err(bad("file.move", "give either `path` and `destination`, or `from` and `to`, not both"));
+        }
+        return super::file::move_paths(s, p);
+    }
     transfer(s, p, true)
 }
 fn trash(s: &mut Session, p: &Value) -> Result<Value> {
     let path = arg(p, "path")?;
-    guard(s, path)?;
-    if !solidcraft_io::is_design_path(path) {
-        return Err(bad("file.trash", "Choose a design file"));
+    if solidcraft_io::vfs::current_scope().is_some() {
+        return super::file::trash_into_folder(s, path);
     }
+    if !solidcraft_io::is_design_path(path) {
+        return Err(bad("file.trash", "trash needs an allowed folder, start with --allow-path"));
+    }
+    guard(s, path)?;
     solidcraft_io::library_files::trash(path).map_err(|e| EngineError::Other(e.to_string()))?;
-    let reply = FileTrashResult { path: path.into(), trashed: true, param_warnings: Vec::new() };
+    let reply = FileTrashResult { path: path.into(), trashed: true, from: None, to: None, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 

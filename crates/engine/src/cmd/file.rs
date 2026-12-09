@@ -32,12 +32,13 @@ use crate::schema::file::{
     OpenedPointCloud, RecoverParams, RecoverResult, RecoveredDesign, RecoveryDiscardParams, RecoveryDiscardResult, RecoveryListParams,
     RecoveryListResult, SignatureRecord, SignatureReport, VerifyParams, VerifyResult,
 };
+use crate::schema::file_library::{FileTransferResult, FileTrashResult};
 use crate::schema::insert_mesh::{InsertMeshParams, MeshInserted};
 use crate::schema::insert_step::{InsertStepParams, StepImportHeader, StepInserted, SurfaceBody};
 use crate::schema::new_design::{NewDesignParams, NewDesignResult};
 use crate::schema::save::{
-    NewFolderParams, NewFolderResult, PackageParams, PackageResult, SaveAllParams, SaveAllResult, SaveAllSkipped, SaveAsParams, SaveParams,
-    SaveResult, SignedSave,
+    NewFolderParams, NewFolderResult, PackageParams, PackageResult, RenameParams, RenameResult, SaveAllParams, SaveAllResult, SaveAllSkipped,
+    SaveAsParams, SaveParams, SaveResult, SignedSave,
 };
 use crate::schema::save_mesh::{SaveMeshResult, SlicerDelivery};
 use crate::schema::slicers::{SlicerInfo, SlicersParams, SlicersResult};
@@ -207,6 +208,17 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "path (a folder; missing folders above it are created; under an agent's scope the folder must lie inside a folder named with --allow-path, not only the open design's folder) ",
             "→ {path, created} (created is false when the folder was already there)",
+        )),
+    CommandSpec::new("file.rename", "Rename", crate::checked!("file.rename", rename_path))
+        .any_part()
+        .doc_only()
+        .noundo()
+        .contract(&RENAME_CONTRACT)
+        .output(output_schema_for::<RenameResult>)
+        .params(concat!(
+            "path (a file or folder), name (the new leaf name in the same folder; no / or \\) ",
+            "→ {from, to}. Never overwrites. Under an agent's scope both paths must lie inside a folder named with --allow-path. ",
+            "A destination inside .trash is refused. The open design's path follows the rename.",
         )),
     CommandSpec::new("file.save_all", "Save All", crate::checked!("file.save_all", save_all)).any_part()
         .icon("save")
@@ -509,6 +521,7 @@ const SAVE_CONTRACT: TypedContract<SaveParams> = TypedContract::new();
 const SAVE_AS_CONTRACT: TypedContract<SaveAsParams> = TypedContract::new();
 const PACKAGE_CONTRACT: TypedContract<PackageParams> = TypedContract::new();
 const NEW_FOLDER_CONTRACT: TypedContract<NewFolderParams> = TypedContract::new();
+const RENAME_CONTRACT: TypedContract<RenameParams> = TypedContract::new();
 const SAVE_ALL_CONTRACT: TypedContract<SaveAllParams> = TypedContract::new();
 const VERIFY_CONTRACT: TypedContract<VerifyParams> = TypedContract::new();
 const GPG_KEYS_CONTRACT: TypedContract<GpgKeysParams> = TypedContract::new();
@@ -3198,8 +3211,8 @@ fn write_bytes(
     if solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled()) {
         return Err(EngineError::Other(format!("{path}: save cancelled")));
     }
-    // Atomic, keeping the version being replaced as `<file>.bak`; a watched save reports how far
-    // the write is and stops on Cancel until the file is replaced.
+    // Atomic. The replaced file is kept as `<file>.bak` only when SOLIDCRAFT_SAVE_BACKUP=1.
+    // A watched save reports how far the write is and stops on Cancel until the file is replaced.
     let host_save = host_saving(s);
     // The drawings kept in files of their own go first: a drawing file that can't be written
     // stops the save, so the design's file never leaves out a drawing that is nowhere.
@@ -3252,11 +3265,14 @@ fn write_bytes(
         }
         out.kept_format = Some(s.doc.format.clone());
         if !lost.is_empty() {
-            out.warnings.get_or_insert_with(Vec::new).extend(
-                lost.iter().map(|what| {
-                    if host_save { format!("Not kept: {what}.") } else { format!("Not kept: {what}. The previous file is `{path}.bak`.") }
-                }),
-            );
+            out.warnings.get_or_insert_with(Vec::new).extend(lost.iter().map(|what| {
+                let kept = format!("Not kept: {what}.");
+                if host_save || !solidcraft_io::safe_write::design_backup_enabled() {
+                    kept
+                } else {
+                    format!("{kept} The previous file is `{path}.bak`.")
+                }
+            }));
             out.not_kept = Some(lost);
         }
     }
@@ -4010,6 +4026,96 @@ fn new_folder(_s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_arg(p, "file.new_folder")?.to_string();
     let created = solidcraft_io::vfs::create_folder(&path).map_err(|e| EngineError::Other(e.to_string()))?;
     serde_json::to_value(NewFolderResult { path, created, param_warnings: Vec::new() }).map_err(|e| bad("file.new_folder", e.to_string()))
+}
+
+/// `from` or `to` as `file.move` reads it when the call is a general rename rather than a design-file move.
+fn move_arg<'a>(p: &'a Value, key: &str) -> Result<&'a str> {
+    str_(p, key)
+        .filter(|text| !text.trim().is_empty() && text.len() < 4096 && !text.contains('\0'))
+        .ok_or_else(|| bad("file.move", format!("A valid {key} is required")))
+}
+
+/// Move any file or folder with `std::fs::rename`. `{from, to}` is the general move; `{path, destination}` stays the design-file move.
+pub(crate) fn move_paths(s: &mut Session, p: &Value) -> Result<Value> {
+    let from = move_arg(p, "from")?;
+    let to = move_arg(p, "to")?;
+    move_and_retarget(s, from, to)?;
+    let reply = FileTransferResult {
+        path: from.to_string(),
+        destination: to.to_string(),
+        from: Some(from.to_string()),
+        to: Some(to.to_string()),
+        warnings: Vec::new(),
+        param_warnings: Vec::new(),
+    };
+    serde_json::to_value(reply).map_err(|e| bad("file.move", e.to_string()))
+}
+
+/// Rename `path` to `name` in the same folder.
+fn rename_path(s: &mut Session, p: &Value) -> Result<Value> {
+    let path = path_arg(p, "file.rename")?;
+    let name = str_(p, "name").filter(|text| !text.trim().is_empty() && text.len() < 4096).ok_or_else(|| bad("file.rename", "`name` is required"))?;
+    if name.contains('/') || name.contains('\\') || name.contains('\0') || name == "." || name == ".." {
+        return Err(bad("file.rename", "`name` must be a new name in the same folder, with no / or \\"));
+    }
+    let to = renamed_path(path, name);
+    move_and_retarget(s, path, &to)?;
+    serde_json::to_value(RenameResult { from: path.to_string(), to, param_warnings: Vec::new() }).map_err(|e| bad("file.rename", e.to_string()))
+}
+
+fn renamed_path(path: &str, name: &str) -> String {
+    let parent = std::path::Path::new(path).parent().filter(|parent| !parent.as_os_str().is_empty());
+    match parent {
+        Some(parent) => parent.join(name).to_string_lossy().into_owned(),
+        None => name.to_string(),
+    }
+}
+
+/// Move `path` into the `.trash` folder of the explicit root that contains it. The caller has
+/// already checked that a scope is active.
+pub(crate) fn trash_into_folder(s: &mut Session, path: &str) -> Result<Value> {
+    let open = canonical_path(s.path.as_deref());
+    let from_canonical = canonical_path(Some(path));
+    let to = solidcraft_io::vfs::trash_entry(path).map_err(|e| EngineError::Other(e.to_string()))?;
+    retarget_open(s, open, from_canonical, &to);
+    let reply = FileTrashResult { path: path.to_string(), trashed: true, from: Some(path.to_string()), to: Some(to), param_warnings: Vec::new() };
+    serde_json::to_value(reply).map_err(|e| bad("file.trash", e.to_string()))
+}
+
+fn move_and_retarget(s: &mut Session, from: &str, to: &str) -> Result<()> {
+    let open = canonical_path(s.path.as_deref());
+    let from_canonical = canonical_path(Some(from));
+    solidcraft_io::vfs::move_entry(from, to).map_err(|e| EngineError::Other(e.to_string()))?;
+    retarget_open(s, open, from_canonical, to);
+    Ok(())
+}
+
+fn canonical_path(path: Option<&str>) -> Option<std::path::PathBuf> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        path.and_then(|path| std::fs::canonicalize(path).ok())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Point the open design at `to` when it was `from`, or at the same place under `to` when a
+/// folder that contained it moved. A path that cannot be resolved is left as it was.
+fn retarget_open(s: &mut Session, open: Option<std::path::PathBuf>, from: Option<std::path::PathBuf>, to: &str) {
+    let (Some(open), Some(from)) = (open, from) else { return };
+    if open == from {
+        s.path = Some(to.to_string());
+        return;
+    }
+    if let Ok(rest) = open.strip_prefix(from)
+        && !rest.as_os_str().is_empty()
+        && let Some(text) = std::path::Path::new(to).join(rest).to_str()
+    {
+        s.path = Some(text.to_string());
+    }
 }
 
 /// `file.package` (#23178): the design with every link broken
@@ -6792,7 +6898,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let backup = solidcraft_io::safe_write::backup_path(&path);
         assert!(!backup.exists());
         s.execute("file.save", &json!({})).unwrap();
-        assert_eq!(std::fs::read(&backup).unwrap(), old, "the native save still writes its backup");
+        assert!(!backup.exists(), "a native save does not write a .bak unless SOLIDCRAFT_SAVE_BACKUP=1");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7696,7 +7802,9 @@ Shape { geometry Box { size 2 2 2 } }",
             }
         }
         std::fs::remove_file(&path).unwrap();
-        std::fs::remove_file(format!("{}.bak", path.display())).unwrap();
+        let backup = format!("{}.bak", path.display());
+        assert!(!std::path::Path::new(&backup).exists(), "a save does not write a .bak unless SOLIDCRAFT_SAVE_BACKUP=1");
+        let _ = std::fs::remove_file(&backup);
     }
 
     /// The model a save keeps writes each distinct sheet-metal body once, and every state names
@@ -8524,7 +8632,7 @@ Shape { geometry Box { size 2 2 2 } }",
             assert!((measure["bodies"][0]["volume_mm3"].as_f64().unwrap() - 6000.0).abs() < 1e-6);
         }
         session.execute("file.save", &json!({"path":packaged})).unwrap();
-        assert_eq!(std::fs::read(solidcraft_io::backup_path(&packaged)).unwrap(), original);
+        assert!(!solidcraft_io::backup_path(&packaged).exists(), "a save does not write a .bak unless SOLIDCRAFT_SAVE_BACKUP=1");
         let before = std::fs::read(&packaged).unwrap();
         assert!(session.execute("file.save", &json!({"path":packaged,"format":"invalid"})).is_err());
         assert_eq!(std::fs::read(&packaged).unwrap(), before);

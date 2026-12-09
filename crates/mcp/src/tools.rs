@@ -2398,6 +2398,7 @@ fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String> {
             | "file.export_view_dxf"
             | "file.copy"
             | "file.move"
+            | "file.rename"
             | "file.trash"
             | "file.import_cache_clear"
             | "file.send_to_slicer"

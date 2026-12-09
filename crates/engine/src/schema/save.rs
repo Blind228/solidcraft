@@ -346,6 +346,46 @@ pub struct NewFolderResult {
     pub param_warnings: Vec<String>,
 }
 
+fn name_required(schema: &mut Schema) {
+    require(schema, "path");
+    require(schema, "name");
+}
+
+/// `name` as `file.rename` reads it: text with something in it, under 4096 bytes. A slash is
+/// still the handler's to refuse, so the schema only describes a non-blank string.
+fn rename_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::String(s) if !s.trim().is_empty() && s.len() < 4096 => Ok(Some(s)),
+        _ => Err(D::Error::custom(whole("`name` is required"))),
+    }
+}
+
+/// Rename a file or folder in its own folder. Not an undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = name_required)]
+pub struct RenameParams {
+    /// The file or folder to rename.
+    #[serde(default, deserialize_with = "save_as_path", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "save_as_path_schema")]
+    pub path: Option<String>,
+    /// The new leaf name. It stays in the same folder, so it cannot contain `/` or `\`.
+    #[serde(default, deserialize_with = "rename_name", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "save_as_path_schema")]
+    pub name: Option<String>,
+}
+
+/// What `file.rename` returns.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct RenameResult {
+    /// The path that was renamed.
+    pub from: String,
+    /// The path it has now.
+    pub to: String,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 #[cfg(test)]
 #[path = "save_tests.rs"]
 mod tests;

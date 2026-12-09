@@ -218,7 +218,7 @@ fn a_newer_files_reply_matches_the_output_schema() {
         name: "a".into(),
         kept_format: Some("solidcraft/99".into()),
         cache_not_saved: None,
-        warnings: Some(vec!["Not kept: x. The previous file is `a.sc.bak`.".into()]),
+        warnings: Some(vec!["Not kept: x.".into()]),
         not_kept: Some(vec!["x".into()]),
         param_warnings: Vec::new(),
         signature: None,
@@ -226,9 +226,22 @@ fn a_newer_files_reply_matches_the_output_schema() {
     .unwrap_or_default();
     assert_eq!(
         lost,
-        json!({"path": "a.sc", "bytes": 3, "name": "a", "kept_format": "solidcraft/99", "warnings": ["Not kept: x. The previous file is `a.sc.bak`."], "not_kept": ["x"]})
+        json!({"path": "a.sc", "bytes": 3, "name": "a", "kept_format": "solidcraft/99", "warnings": ["Not kept: x."], "not_kept": ["x"]})
     );
     matches("file.save", &lost);
+    let opted = serde_json::to_value(SaveResult {
+        path: "a.sc".into(),
+        bytes: 3,
+        name: "a".into(),
+        kept_format: Some("solidcraft/99".into()),
+        cache_not_saved: None,
+        warnings: Some(vec!["Not kept: x. The previous file is `a.sc.bak`.".into()]),
+        not_kept: Some(vec!["x".into()]),
+        param_warnings: Vec::new(),
+        signature: None,
+    })
+    .unwrap_or_default();
+    matches("file.save", &opted);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

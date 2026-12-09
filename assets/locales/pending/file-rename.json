@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.file.rename": "Rename"
+  },
+  "ar": {
+    "cmd.file.rename": "إعادة تسمية"
+  },
+  "de": {
+    "cmd.file.rename": "Umbenennen"
+  },
+  "he": {
+    "cmd.file.rename": "שינוי שם"
+  },
+  "ja": {
+    "cmd.file.rename": "名前を変更"
+  },
+  "ko": {
+    "cmd.file.rename": "이름 바꾸기"
+  },
+  "vi": {
+    "cmd.file.rename": "Đổi tên"
+  },
+  "zh": {
+    "cmd.file.rename": "重命名"
+  }
+}

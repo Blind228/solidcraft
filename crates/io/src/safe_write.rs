@@ -517,11 +517,26 @@ pub fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> std::io::Result<
     write_atomic_with(path, bytes, backup, |_| {})
 }
 
-/// Save a design with its backup. Capture the stamp of the file just written, before another
+/// Whether a design save keeps the replaced file as `<path>.bak`. Off unless
+/// `SOLIDCRAFT_SAVE_BACKUP=1`. Anything else, including an empty value, leaves the backup off.
+pub fn design_backup_enabled() -> bool {
+    design_backup_flag(std::env::var_os("SOLIDCRAFT_SAVE_BACKUP").as_deref())
+}
+
+fn design_backup_flag(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+/// Save a design. The replaced file is kept as `<path>.bak` only when
+/// [`design_backup_enabled`] is set. Capture the stamp of the file just written, before another
 /// writer can replace the destination. A browser design has no disk stamp.
 pub fn write_design_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<Option<FileStamp>> {
+    write_design_atomic_with(path, bytes, design_backup_enabled())
+}
+
+fn write_design_atomic_with(path: &Path, bytes: &[u8], backup: bool) -> std::io::Result<Option<FileStamp>> {
     let mut stamp = None;
-    write_atomic_with(path, bytes, true, |file| stamp = FileStamp::from_file(file))?;
+    write_atomic_with(path, bytes, backup, |file| stamp = FileStamp::from_file(file))?;
     Ok(stamp.map(|s| s.with_bytes(bytes)))
 }
 
@@ -1926,6 +1941,36 @@ mod tests {
         assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&path).unwrap(), b"original content");
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A design save writes no `.bak` unless the backup was asked for. The process environment
+    /// cannot be changed here (`set_var` is unsafe, and this crate forbids unsafe code), so the
+    /// flag is tested on its own and the write path is tested with the same switch the save uses.
+    #[test]
+    fn design_backup_is_off_unless_solidcraft_save_backup_is_one() {
+        assert!(design_backup_flag(Some(std::ffi::OsStr::new("1"))));
+        assert!(!design_backup_flag(None));
+        assert!(!design_backup_flag(Some(std::ffi::OsStr::new(""))));
+        assert!(!design_backup_flag(Some(std::ffi::OsStr::new("0"))));
+        assert!(!design_backup_flag(Some(std::ffi::OsStr::new("true"))));
+        let directory = fresh_dir("design-backup");
+        let path = directory.join("part.sc");
+        write_design_atomic_with(&path, b"one", false).unwrap();
+        write_design_atomic_with(&path, b"two", false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        assert!(!backup_path(&path).exists(), "a design save does not write a .bak by default");
+        write_design_atomic_with(&path, b"three", true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"three");
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), b"two");
+        let live = write_design_atomic(&path, b"four").unwrap();
+        assert!(live.is_some());
+        assert_eq!(fs::read(&path).unwrap(), b"four");
+        if design_backup_enabled() {
+            assert_eq!(fs::read(backup_path(&path)).unwrap(), b"three");
+        } else {
+            assert_eq!(fs::read(backup_path(&path)).unwrap(), b"two", "the default save leaves the older backup untouched");
+        }
+        let _ = fs::remove_dir_all(&directory);
     }
 }
 

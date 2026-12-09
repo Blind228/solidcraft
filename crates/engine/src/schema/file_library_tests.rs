@@ -8,11 +8,14 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<FileTransferParams>(), &["destination", "path"]);
+    assert_keys(input_schema_for::<FileTransferParams>(), &["destination", "from", "path", "to"]);
     assert_keys(input_schema_for::<FileTrashParams>(), &["path"]);
-    // Both commands need their paths, so the schema says so even though the type leaves them to
-    // the handler, whose message a caller then hears.
-    assert_eq!(input_schema_for::<FileTransferParams>().as_value()["required"], json!(["path", "destination"]));
+    // A design-file move names path and destination. A general move names from and to. The type
+    // leaves every key to the handler, whose message a caller then hears.
+    assert_eq!(
+        input_schema_for::<FileTransferParams>().as_value()["anyOf"],
+        json!([{"required": ["path", "destination"]}, {"required": ["from", "to"]}])
+    );
     assert_eq!(input_schema_for::<FileTrashParams>().as_value()["required"], json!(["path"]));
 }
 
@@ -91,7 +94,7 @@ fn replies_match_the_output_schema() {
     // The Trash reply names the file and says it can be put back. A real Trash call needs the
     // desktop's trash backend, which no test run can count on; `cmd::file_library`'s own tests
     // cover one where it is available.
-    let trashed = FileTrashResult { path: at("Gone.sc"), trashed: true, param_warnings: Vec::new() };
+    let trashed = FileTrashResult { path: at("Gone.sc"), trashed: true, from: None, to: None, param_warnings: Vec::new() };
     let reply = serde_json::to_value(trashed).unwrap_or_else(|e| panic!("{e}"));
     let schema = output_schema_for::<FileTrashResult>();
     let schema = schema.as_value();

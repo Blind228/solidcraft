@@ -1702,6 +1702,7 @@ fn hostile_params_never_panic() {
                     | "file.save"
                     | "file.save_as"
                     | "file.new_folder"
+                    | "file.rename"
                     | "file.export"
                     | "file.save_mesh"
                     | "sketch.export_dxf"
