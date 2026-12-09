@@ -4,4 +4,5 @@
       color: #4a5060; font: 14px system-ui, sans-serif; background: #e8ebf0; z-index: 10; transition: opacity 300ms ease; }
     #solidcraft_loading.done { opacity: 0; pointer-events: none; }
     #solidcraft_loading img { width: min(60vmin, 360px); height: auto; }
+    #solidcraft_loading p, #solidcraft_loading_status { margin: 16px 24px 0; max-width: 36em; text-align: center; }
     .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }

@@ -21,7 +21,7 @@
   <meta name="twitter:description" content="Open-source parametric CAD built in Rust. Desktop, browser, and MCP for AI agents.">
   <meta name="twitter:image" content="https://docs.solidcraft.io/og.png">
   <meta name="twitter:image:alt" content="SolidCraft: open-source parametric CAD built in Rust">
-  <link data-trunk rel="rust" data-bin="solidcraft-web" data-cargo-profile-release="web-release" data-wasm-opt="z" data-weak-refs />
+  <link data-trunk rel="rust" data-bin="solidcraft-web" data-cargo-profile-release="web-release" data-wasm-opt="z" data-weak-refs data-wasm-opt-params="--enable-bulk-memory --enable-bulk-memory-opt --enable-sign-ext --enable-mutable-globals --enable-multivalue --enable-nontrapping-float-to-int --enable-reference-types" />
   <!-- The Forms compute worker runs the app's own wasm (src/compute_worker.rs). -->
   <link data-trunk rel="copy-file" href="compute-worker.js" />
   <link data-trunk rel="copy-file" href="../../assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf" data-target-path="fonts" />
@@ -56,36 +56,263 @@
 </head>
 <body>
   <canvas id="solidcraft_canvas"></canvas>
-  <div id="solidcraft_loading" role="status"><img src="loading-logo.svg" alt=""><span class="sr-only">Loading SolidCraft&hellip;</span></div>
+  <div id="solidcraft_loading" role="status"><img src="loading-logo.svg" alt=""><span class="sr-only">Loading SolidCraft&hellip;</span><p id="solidcraft_loading_status"></p></div>
   <script>
-    // Offline use and updates (sw.js; written into release builds by `cargo xtask web-offline`).
-    if ("serviceWorker" in navigator) {
-      // A first visit keeps its own download of the app's wasm for the worker, which keeps what its
-      // build's cache already holds (sw.js `keep()`), so the app isn't downloaded twice when the
-      // browser's HTTP cache can't hold it. Only bytes with the SHA-256 that build.json lists go into
-      // that build's cache; on any error the worker downloads them itself.
-      const fetchFirst = window.fetch, keeping = [];
-      const keepForWorker = async (response) => {
-        const base = new URL("./", location.href), file = response.url.slice(base.href.length);
-        const [build, body] = await Promise.all([fetchFirst("build.json", { cache: "no-store" }).then((r) => r.json()), response.arrayBuffer()]);
-        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", body));
-        const sha256 = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
-        if (!response.url.startsWith(base.href) || !build.files.some((f) => f.file === file && f.sha256 === sha256)) return;
-        const cache = await caches.open(`solidcraft-app ${base.pathname} ${build.version}`);
-        await cache.put(response.url, new Response(body, { headers: response.headers }));
+    // Download progress and load failures. The screen-reader text stays first, so a test that
+    // waits until this box no longer begins with "Loading" still means the app started or failed.
+    // A slow phone is never given up on: nothing here times the download out.
+    (function () {
+      let started = false;
+      const appIsUp = () => started || window.__solidcraftStarted;
+      const statusEl = () => document.getElementById("solidcraft_loading_status");
+      const setStatus = (text) => { if (!appIsUp() && statusEl()) statusEl().textContent = text; };
+      const mb = (n) => (n / 1048576).toFixed(n >= 10485760 ? 0 : 1);
+      const showError = (message) => {
+        if (appIsUp()) return;
+        const el = document.getElementById("solidcraft_loading");
+        if (!el || el.classList.contains("done")) return;
+        started = true;
+        el.replaceChildren();
+        for (const line of [message, "If this keeps happening, reload with ?webgl at the end of the address."]) {
+          const p = document.createElement("p");
+          p.textContent = line;
+          el.appendChild(p);
+        }
       };
-      if (!navigator.serviceWorker.controller) {
-        window.fetch = (...args) => {
-          const response = fetchFirst(...args);
-          keeping.push(response.then((r) => r.ok && r.url.endsWith(".wasm") && keepForWorker(r.clone())).catch(() => {}));
-          return response;
-        };
-      }
-      addEventListener("load", () => {
-        window.fetch = fetchFirst;
-        Promise.all(keeping).then(() => navigator.serviceWorker.register("sw.js")).catch(() => {});
+      addEventListener("TrunkApplicationStarted", () => { started = true; });
+      addEventListener("error", (event) => {
+        const err = event.error;
+        const name = err && err.name ? err.name + ": " : "";
+        showError("SolidCraft failed to load: " + name + ((err && err.message) || event.message || "unknown error"));
       });
-    }
+      addEventListener("unhandledrejection", (event) => {
+        const reason = event.reason;
+        const name = reason && reason.name ? reason.name + ": " : "";
+        showError("SolidCraft failed to load: " + name + ((reason && reason.message) || String(reason)));
+      });
+      // The body is decoded bytes. Content-Length is often the compressed size, or hidden
+      // once the browser has decoded it, so the percentage uses X-Uncompressed-Length when
+      // nginx sent it and otherwise counts megabytes only.
+      const trackProgress = (response) => {
+        if (!response.body) return response;
+        const rawLen = Number(response.headers.get("X-Uncompressed-Length"));
+        const contentLen = Number(response.headers.get("Content-Length"));
+        let total = Number.isFinite(rawLen) && rawLen > 0 ? rawLen : 0;
+        let fromContentLength = false;
+        if (total === 0 && Number.isFinite(contentLen) && contentLen > 0) {
+          total = contentLen;
+          fromContentLength = true;
+        }
+        let got = 0;
+        const reader = response.body.getReader();
+        const stream = new ReadableStream({
+          async pull(controller) {
+            try {
+              const { done, value } = await reader.read();
+              if (done) { setStatus("Starting…"); controller.close(); return; }
+              got += value.byteLength;
+              if (fromContentLength && got > total) { total = 0; fromContentLength = false; }
+              setStatus(total > 0
+                ? `Downloading… ${mb(got)} MB (${Math.min(100, Math.floor((got / total) * 100))}%)`
+                : `Downloading… ${mb(got)} MB`);
+              controller.enqueue(value);
+            } catch (error) {
+              setStatus("");
+              controller.error(error);
+            }
+          },
+          cancel(reason) { return reader.cancel(reason); },
+        });
+        // Drop Content-Length so instantiateStreaming does not treat the compressed size as
+        // the module length. Keep application/wasm so it does not buffer the whole module.
+        const headers = new Headers();
+        headers.set("Content-Type", response.headers.get("Content-Type") || "application/wasm");
+        return new Response(stream, { status: response.status, statusText: response.statusText, headers });
+      };
+      window.__solidcraftTrack = trackProgress;
+
+      // Offline use and updates (sw.js; written into release builds by `cargo xtask web-offline`).
+      const fetchFirst = window.fetch;
+      const keeping = [];
+      const hasWorker = "serviceWorker" in navigator;
+      const firstVisit = hasWorker && !navigator.serviceWorker.controller;
+      const buildReady = firstVisit ? fetchFirst("build.json", { cache: "no-store" }).then((r) => r.json()).catch(() => null) : null;
+      // Incremental SHA-256. crypto.subtle.digest needs the whole buffer, a second copy of the wasm.
+      const createSha256 = () => {
+        const K = Uint32Array.from([
+          0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+          0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+          0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+          0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+          0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+          0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+          0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+          0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ]);
+        let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+        let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+        let seen = 0;
+        const pending = new Uint8Array(64);
+        let filled = 0;
+        const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+        const compress = (view) => {
+          const w = new Uint32Array(64);
+          for (let i = 0; i < 16; i++) w[i] = view.getUint32(i * 4);
+          for (let i = 16; i < 64; i++) {
+            const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+            const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+          }
+          let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+          for (let i = 0; i < 64; i++) {
+            const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const ch = (e & f) ^ (~e & g);
+            const t1 = (h + s1 + ch + K[i] + w[i]) >>> 0;
+            const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const maj = (a & b) ^ (a & c) ^ (b & c);
+            const t2 = (s0 + maj) >>> 0;
+            h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+          }
+          h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+          h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+        };
+        return {
+          update(data) {
+            seen += data.length;
+            let off = 0;
+            if (filled !== 0) {
+              const n = Math.min(64 - filled, data.length);
+              pending.set(data.subarray(0, n), filled);
+              filled += n;
+              off = n;
+              if (filled === 64) { compress(new DataView(pending.buffer, pending.byteOffset, 64)); filled = 0; }
+            }
+            while (off + 64 <= data.length) {
+              compress(new DataView(data.buffer, data.byteOffset + off, 64));
+              off += 64;
+            }
+            if (off < data.length) { pending.set(data.subarray(off), 0); filled = data.length - off; }
+          },
+          hex() {
+            const rest = new Uint8Array(128);
+            rest.set(pending.subarray(0, filled));
+            rest[filled] = 0x80;
+            const lengthAt = filled < 56 ? 56 : 120;
+            const bits = seen * 8;
+            const view = new DataView(rest.buffer);
+            view.setUint32(lengthAt, Math.floor(bits / 4294967296));
+            view.setUint32(lengthAt + 4, bits >>> 0);
+            compress(new DataView(rest.buffer, 0, 64));
+            if (lengthAt === 120) compress(new DataView(rest.buffer, 64, 64));
+            return [h0, h1, h2, h3, h4, h5, h6, h7].map((word) => word.toString(16).padStart(8, "0")).join("");
+          },
+        };
+      };
+      const keepForWorker = async (response) => {
+        const base = new URL("./", location.href);
+        const file = response.url.slice(base.href.length);
+        if (!response.body || !response.url.startsWith(base.href)) return;
+        // One read updates the hash and fills the cache. Reading only the hash side would leave
+        // the other branch of the clone holding the whole module. The body is already decoded,
+        // so the stored response must not keep Content-Encoding. sw.js keep() trusts a cache hit,
+        // so a hash that is not this build's is deleted.
+        const headers = new Headers(response.headers);
+        headers.delete("Content-Encoding");
+        headers.delete("Content-Length");
+        const hash = createSha256();
+        const reader = response.body.getReader();
+        const stream = new ReadableStream({
+          async pull(controller) {
+            try {
+              const { done, value } = await reader.read();
+              if (done) { controller.close(); return; }
+              hash.update(value);
+              controller.enqueue(value);
+            } catch (error) {
+              controller.error(error);
+            }
+          },
+          cancel(reason) { return reader.cancel(reason); },
+        });
+        let cacheName = "";
+        try {
+          const found = await buildReady;
+          if (!found || !found.files) {
+            await reader.cancel().catch(() => {});
+            return;
+          }
+          cacheName = `solidcraft-app ${base.pathname} ${found.version}`;
+          const cache = await caches.open(cacheName);
+          await cache.put(response.url, new Response(stream, { headers }));
+          const sha256 = hash.hex();
+          if (!found.files.some((entry) => entry.file === file && entry.sha256 === sha256)) await cache.delete(response.url);
+        } catch (error) {
+          await reader.cancel().catch(() => {});
+          if (cacheName) await caches.open(cacheName).then((cache) => cache.delete(response.url)).catch(() => {});
+          throw error;
+        }
+      };
+      // Trunk calls fetch with a URL (not a string). A Request has .url. Match the response too,
+      // so a redirect still counts. Any .wasm: the offline stand-in is app-<build>.wasm, and the
+      // real module is *_bg.wasm.
+      const requestUrl = (input) => {
+        if (typeof input === "string") return input;
+        if (typeof URL === "function" && input instanceof URL) return input.href;
+        if (input && typeof input.url === "string") return input.url;
+        return "";
+      };
+      const isWasmUrl = (raw) => {
+        try { return new URL(raw, location.href).pathname.endsWith(".wasm"); }
+        catch { return false; }
+      };
+      // `load` can fire before the wasm fetch (the wasm is not a document subresource). The keep
+      // promise is pushed when that fetch is called. The worker is registered only after the call
+      // has been seen, and this wrapper stays until then so a late fetch is still counted and kept.
+      let wasmFetchSeen = false;
+      let loadFired = false;
+      let registered = false;
+      const releaseFetch = () => { window.fetch = fetchFirst; };
+      const registerWorker = () => {
+        if (!hasWorker || registered) return;
+        registered = true;
+        Promise.all(keeping).then(() => navigator.serviceWorker.register("sw.js")).catch(() => {});
+      };
+      const considerRegister = () => {
+        if (!loadFired) return;
+        // A return visit already has a worker, so check for an update without waiting. The
+        // wrapper stays until the wasm fetch is seen, or a slow load would show no progress.
+        if (wasmFetchSeen) releaseFetch();
+        if (!firstVisit || wasmFetchSeen) registerWorker();
+      };
+      window.fetch = (...args) => {
+        const pending = fetchFirst(...args);
+        if (isWasmUrl(requestUrl(args[0])) && !wasmFetchSeen) {
+          wasmFetchSeen = true;
+          if (firstVisit) {
+            // Registered before the progress wrapper, so clone() still has this response's URL.
+            keeping.push(pending.then((response) => {
+              if (response.ok && response.body) return keepForWorker(response.clone());
+            }).catch(() => {}));
+          }
+          considerRegister();
+        }
+        return pending.then((response) => {
+          const wasm = response.ok && !!response.body && isWasmUrl(response.url);
+          if (wasm && !wasmFetchSeen) {
+            wasmFetchSeen = true;
+            if (firstVisit) keeping.push(keepForWorker(response.clone()).catch(() => {}));
+            considerRegister();
+          }
+          if (!wasm) return response;
+          // The tracked body is a new Response, so its URL is empty and is not the cache key.
+          return window.__solidcraftTrack(response);
+        });
+      };
+      addEventListener("load", () => {
+        loadFired = true;
+        considerRegister();
+      });
+    })();
     // Install as an app: the browser's offer can come before the app runs, so it is kept here for
     // the app's File ▸ Install app… item (src/install.rs). Installed, the browser makes no more offers.
     addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); window.solidcraftInstall = e; });

@@ -1,7 +1,8 @@
 //! SolidCraft in the browser.
 //!
 //! Runs the same [`solidcraft_ui_egui::SolveApp`] as the desktop app through eframe's web runner
-//! (wgpu: WebGPU where available, WebGL2 otherwise). Build with `trunk build --release` from this
+//! (wgpu: WebGPU where the browser can start it, otherwise WebGL2, including a retry when the
+//! first surface fails). Build with `trunk build --release` from this
 //! directory (output in `dist/web`). URL flags: `?webgl` forces WebGL2 (remembered until
 //! `?webgpu`), `?sample` opens the sample part, `?embed=editor` runs it as an editing embed in a
 //! host page (no application bar or start page; nothing kept in the browser; #8517).
@@ -64,7 +65,7 @@ fn query_flag(query: &str, name: &str) -> bool {
 
 /// Launch options use exact query keys; URL values are decoded only once.
 #[cfg(any(target_arch = "wasm32", test))]
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 struct Launch {
     open: Option<String>,
     embed: bool,
@@ -1659,6 +1660,51 @@ mod web {
         Ok(uint8_arr.to_vec())
     }
 
+    /// Remember WebGL2 the way `?webgl` does, after an automatic fallback actually started.
+    /// `?webgpu` is not remembered here: the next visit tries WebGPU again.
+    fn remember_webgl() {
+        if !crate::Launch::parse(&query()).persists() {
+            return;
+        }
+        if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+            let _ = storage.set_item(&crate::channel::key(WEBGL_KEY), "1");
+        }
+    }
+
+    /// A fresh canvas. A WebGPU surface that failed can leave the old one unable to take WebGL.
+    fn replace_canvas(document: &web_sys::Document, old: &web_sys::HtmlCanvasElement) -> Option<web_sys::HtmlCanvasElement> {
+        let element = document.create_element("canvas").ok()?;
+        element.set_id(CANVAS_ID);
+        let fresh: web_sys::HtmlCanvasElement = element.dyn_into().ok()?;
+        old.dyn_ref::<web_sys::Element>()?.replace_with_with_node_1(fresh.dyn_ref::<web_sys::Node>()?).ok()?;
+        Some(fresh)
+    }
+
+    /// The loading screen says why startup stopped, as text (not HTML from the error value).
+    fn show_start_error(el: &web_sys::Element, detail: &str) {
+        let Some(node) = el.dyn_ref::<web_sys::Node>() else { return };
+        let detail: String = if detail.is_empty() { "unknown error".into() } else { detail.chars().take(400).collect() };
+        let Some(document) = node.owner_document() else {
+            node.set_text_content(Some(&format!("SolidCraft failed to start: {detail}")));
+            return;
+        };
+        node.set_text_content(None);
+        let add = |text: &str| {
+            let Ok(p) = document.create_element("p") else { return };
+            if let Some(p_node) = p.dyn_ref::<web_sys::Node>() {
+                p_node.set_text_content(Some(text));
+                let _ = node.append_child(p_node);
+            }
+        };
+        add(&format!("SolidCraft failed to start: {detail}"));
+        add("A browser with WebGPU or WebGL2 is required. Reload with ?webgl at the end of the address.");
+    }
+
+    /// Tell the loading script the app is up, so a later error does not replace the page.
+    fn mark_started(window: &web_sys::Window) {
+        let _ = js_sys::Reflect::set(window.as_ref(), &"__solidcraftStarted".into(), &wasm_bindgen::JsValue::TRUE);
+    }
+
     pub fn start() {
         eframe::WebLogger::init(log::LevelFilter::Info).ok();
         solidcraft_ui_egui::i18n::install();
@@ -1680,25 +1726,37 @@ mod web {
             };
             // The window's pass (egui's) has no depth buffer: the scene has its own
             // (`install_viewport`).
-            let mut options = eframe::WebOptions { depth_buffer: 0, ..Default::default() };
-            if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
-                if webgl() {
-                    create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
-                }
-                // Indirect draws that start at an instance, where the browser has them: instanced
-                // meshes are drawn a call per pipeline (`solidcraft_viewport_gpu::INDIRECT_DRAWS`).
-                let base = create.device_descriptor.clone();
-                create.device_descriptor = std::sync::Arc::new(move |adapter| {
-                    let mut d = solidcraft_viewport_gpu::window_device_request(adapter, base(adapter));
-                    d.required_features |= adapter.features() & eframe::wgpu::Features::INDIRECT_FIRST_INSTANCE;
-                    d
-                });
-            }
-            let mouse_canvas = canvas.clone();
+            // wgpu already drops WebGPU when `navigator.gpu` is missing or `requestAdapter`
+            // fails. A device or surface that fails after that retries once on a new canvas
+            // with WebGL2. `?webgpu` still tries WebGPU first and does not remember the fallback.
+            let explicit_webgpu = crate::query_flag(&query(), "webgpu");
+            let asked_webgl = webgl();
+            let mut force_gl = asked_webgl;
             let runner = eframe::WebRunner::new();
-            let result = runner
+            let mut canvas = canvas;
+            let result = loop {
+                let launch = crate::Launch::parse(&query());
+                let window = window.clone();
+                let mut options = eframe::WebOptions { depth_buffer: 0, ..Default::default() };
+                if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
+                    if force_gl {
+                        create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
+                    }
+                    // Indirect draws that start at an instance, where the browser has them: instanced
+                    // meshes are drawn a call per pipeline (`solidcraft_viewport_gpu::INDIRECT_DRAWS`).
+                    let base = create.device_descriptor.clone();
+                    create.device_descriptor = std::sync::Arc::new(move |adapter| {
+                        let mut d = solidcraft_viewport_gpu::window_device_request(adapter, base(adapter));
+                        d.required_features |= adapter.features() & eframe::wgpu::Features::INDIRECT_FIRST_INSTANCE;
+                        d
+                    });
+                }
+                let mouse_canvas = canvas.clone();
+                // The closure takes its own window: this one is used again after start returns.
+                let for_app = window.clone();
+                let result = runner
                 .start(
-                    canvas,
+                    canvas.clone(),
                     options,
                     Box::new(move |cc| {
                         solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
@@ -1785,20 +1843,20 @@ mod web {
                         // newer than those read here.
                         let other_tab_prefs = PrefsInbox::default();
                         if launch.persists() {
-                            hear_settings_from_other_tabs(&window, &cc.egui_ctx, other_tab_prefs.clone());
+                            hear_settings_from_other_tabs(&for_app, &cc.egui_ctx, other_tab_prefs.clone());
                         }
                         if launch.persists() && let Some(p) = cc.storage.and_then(|s| solidcraft_ui_egui::prefs::stored(|k| s.get_string(&crate::channel::key(k)))) {
                             app.load_prefs(&p);
                         }
                         // Before any design opens: it may get its remembered views back (#23271).
                         if launch.persists() {
-                            let saved = window.local_storage().ok().flatten().and_then(|s| s.get_item(&crate::view_memory_key()).ok().flatten());
+                            let saved = for_app.local_storage().ok().flatten().and_then(|s| s.get_item(&crate::view_memory_key()).ok().flatten());
                             solidcraft_ui_egui::documents::use_host_view_memory(&mut app, saved.as_deref());
                         }
                         if launch.persists() {
                             files::start(&files, crate::suppress_recovery_after_leave(&app.preferences));
                             crate::server::probe(&files);
-                            give_up_autosave_on_leave(&window, files.clone());
+                            give_up_autosave_on_leave(&for_app, files.clone());
                         }
                         #[cfg(feature = "usage-stats")]
                         if launch.persists() {
@@ -1824,14 +1882,14 @@ mod web {
                                 app.home.show(rev);
                             }
                         }
-                        let mouse_buttons = crate::mouse_buttons::install(&window, &mouse_canvas, &cc.egui_ctx);
-                        let pointer_stream = crate::pointer_stream::install(&window, &mouse_canvas, &cc.egui_ctx);
-                        crate::pen_detection::install(&mut app, &window, &cc.egui_ctx);
-                        let wheel_samples = crate::wheel_samples::install(&window);
+                        let mouse_buttons = crate::mouse_buttons::install(&for_app, &mouse_canvas, &cc.egui_ctx);
+                        let pointer_stream = crate::pointer_stream::install(&for_app, &mouse_canvas, &cc.egui_ctx);
+                        crate::pen_detection::install(&mut app, &for_app, &cc.egui_ctx);
+                        let wheel_samples = crate::wheel_samples::install(&for_app);
                         let api = Api::install(sender, cc.egui_ctx.clone()).map_err(|e| format!("SolidCraft browser API: {e:?}"))?;
                         let font_language = app.preferences.language.clone();
                         let linked = crate::linked::Download::start(launch.open.as_deref(), &cc.egui_ctx, &files);
-                        let full_url = window.location().href().ok().and_then(|value| url::Url::parse(&value).ok()).map(|url| launch.full_app_url(url));
+                        let full_url = for_app.location().href().ok().and_then(|value| url::Url::parse(&value).ok()).map(|url| launch.full_app_url(url));
                         Ok(Box::new(Shell {
                             app,
                             launch,
@@ -1875,17 +1933,30 @@ mod web {
                     }),
                 )
                 .await;
-            if result.is_ok()
-                && crate::Launch::parse(&query()).persists()
-                && let Some(window) = web_sys::window()
-            {
-                keep_when_hidden(&window, &runner);
-            }
+                if result.is_ok() {
+                    if force_gl && !asked_webgl && !explicit_webgpu {
+                        remember_webgl();
+                    }
+                    mark_started(&window);
+                    if crate::Launch::parse(&query()).persists() {
+                        keep_when_hidden(&window, &runner);
+                    }
+                    break result;
+                }
+                if force_gl {
+                    break result;
+                }
+                let Some(fresh) = replace_canvas(&document, &canvas) else { break result };
+                canvas = fresh;
+                force_gl = true;
+                log::info!("SolidCraft graphics: WebGPU did not start, retrying with WebGL2");
+            };
             if let Some(el) = document.get_element_by_id(LOADING_ID) {
-                match result {
+                match &result {
                     Ok(()) => dismiss_loading(el),
                     Err(e) => {
-                        el.set_inner_html(&format!("<p>SolidCraft failed to start: {e:?}</p><p>A browser with WebGPU or WebGL2 is required.</p>"))
+                        let detail = e.as_string().unwrap_or_else(|| format!("{e:?}"));
+                        show_start_error(&el, &detail);
                     }
                 }
             }
