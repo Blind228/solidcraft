@@ -278,13 +278,23 @@ fn move_rename_and_trash_stay_inside_the_agents_folders() {
         assert!(err.contains("trash folder"), "{err}");
         assert!(!root.join(".trash").exists(), "a refused move does not create .trash");
 
+        // The design this session has open is not trashed, and the session path does not follow
+        // a file into the trash.
+        let err = s.execute("file.trash", &json!({"path": &part})).unwrap_err().to_string();
+        assert!(err.contains("design is open; close or save elsewhere first"), "{err}");
+        assert_eq!(s.path.as_deref(), Some(part.as_str()));
+        assert_eq!(std::fs::read(&part).unwrap(), b"part-bytes");
+        assert!(!root.join(".trash").exists(), "a refused trash does not create .trash");
+
+        // Detach the session, then the trash mechanics (collision suffix, restore by moving) still run.
+        s.path = None;
         let trashed = s.execute("file.trash", &json!({"path": &part})).unwrap();
         let trashed_to = trashed["to"].as_str().unwrap().to_string();
         assert!(trashed_to.ends_with(".trash/Parts/sub/part.sc"), "{trashed_to}");
         assert_eq!(trashed["from"], json!(part));
         assert_eq!(trashed["trashed"], json!(true));
         assert_eq!(std::fs::read(&trashed_to).unwrap(), b"part-bytes");
-        assert_eq!(s.path.as_deref(), Some(trashed_to.as_str()));
+        assert!(s.path.is_none());
         std::fs::write(&part, b"again").unwrap();
         let second = s.execute("file.trash", &json!({"path": &part})).unwrap();
         let second_to = second["to"].as_str().unwrap().to_string();
@@ -301,7 +311,7 @@ fn move_rename_and_trash_stay_inside_the_agents_folders() {
         s.execute("file.move", &json!({"from": &trashed_to, "to": &restored})).unwrap();
         assert_eq!(std::fs::read(&restored).unwrap(), b"part-bytes");
         assert!(!std::path::Path::new(&trashed_to).exists());
-        assert_eq!(s.path.as_deref(), Some(restored.as_str()));
+        assert!(s.path.is_none(), "moving a file this session is not open on leaves the session path");
     });
 
     let hidden = PathScope::new([root.clone()]).without_hidden();
@@ -345,5 +355,56 @@ fn move_rename_and_trash_stay_inside_the_agents_folders() {
     });
     assert_eq!(std::fs::read(&note).unwrap(), b"note");
     assert!(solidcraft_io::vfs::current_scope().is_none());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// An agent's session is one design. The design that is open is never moved into the trash, nor
+/// the folder that holds it. Renaming or moving it renames the design when its name came from the
+/// file; a name the user chose stays.
+#[test]
+fn an_agent_session_keeps_its_open_design() {
+    let base = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-path-scope-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    std::fs::create_dir_all(root.join("Parts/sub")).unwrap();
+    let at = |f: &str| root.join(f).to_string_lossy().into_owned();
+    let (part, note) = (at("Parts/sub/part.sc"), at("note.txt"));
+    std::fs::write(&part, b"part-bytes").unwrap();
+    std::fs::write(&note, b"note").unwrap();
+    let mut s = Session::new(solidcraft_doc::Document::new("part"));
+    s.path = Some(part.clone());
+
+    scoped(Some(PathScope::new([root.clone()])), || {
+        // (a) The open design, and the folders that hold it, cannot be trashed.
+        for target in [part.clone(), at("Parts/sub"), at("Parts")] {
+            let err = s.execute("file.trash", &json!({"path": &target})).unwrap_err().to_string();
+            assert!(err.contains("design is open; close or save elsewhere first"), "{target}: {err}");
+            assert!(std::path::Path::new(&part).is_file(), "the open design stays");
+            assert!(!root.join(".trash").exists(), "nothing is created in the trash");
+            assert_eq!(s.path.as_deref(), Some(part.as_str()));
+        }
+        // Something else still can be.
+        let trashed = s.execute("file.trash", &json!({"path": &note})).unwrap();
+        assert_eq!(trashed["to"], json!(at(".trash/note.txt")));
+        s.execute("file.move", &json!({"from": at(".trash/note.txt"), "to": &note})).unwrap();
+
+        // (b) A name that came from the file follows a rename and a move of the folder holding it.
+        let renamed = s.execute("file.rename", &json!({"path": &part, "name": "renamed.sc"})).unwrap();
+        let renamed_to = at("Parts/sub/renamed.sc");
+        assert_eq!(renamed["to"], json!(renamed_to));
+        assert_eq!(s.path.as_deref(), Some(renamed_to.as_str()));
+        assert_eq!(s.doc.name, "renamed");
+        s.execute("file.move", &json!({"from": at("Parts"), "to": at("Archive")})).unwrap();
+        assert_eq!(s.path.as_deref(), Some(at("Archive/sub/renamed.sc").as_str()));
+        assert_eq!(s.doc.name, "renamed");
+        s.execute("file.move", &json!({"from": at("Archive/sub/renamed.sc"), "to": at("Archive/sub/final.sc")})).unwrap();
+        assert_eq!((s.doc.name.as_str(), s.path.as_deref()), ("final", Some(at("Archive/sub/final.sc").as_str())));
+        // A name the user chose is kept.
+        s.user_named = true;
+        s.doc_mut().name = "My Part".into();
+        s.execute("file.rename", &json!({"path": at("Archive/sub/final.sc"), "name": "again.sc"})).unwrap();
+        assert_eq!(s.doc.name, "My Part");
+        assert_eq!(s.path.as_deref(), Some(at("Archive/sub/again.sc").as_str()));
+    });
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -4074,10 +4074,14 @@ fn renamed_path(path: &str, name: &str) -> String {
 /// Move `path` into the `.trash` folder of the explicit root that contains it. The caller has
 /// already checked that a scope is active.
 pub(crate) fn trash_into_folder(s: &mut Session, path: &str) -> Result<Value> {
-    let open = canonical_path(s.path.as_deref());
-    let from_canonical = canonical_path(Some(path));
+    // The design open in this session, or a folder that holds it, is never trashed: the session's
+    // path would follow it into the trash and the next save would write there.
+    if let (Some(open), Some(from)) = (canonical_path(s.path.as_deref()), canonical_path(Some(path)))
+        && (open == from || open.starts_with(&from))
+    {
+        return Err(EngineError::Other(format!("{path}: design is open; close or save elsewhere first")));
+    }
     let to = solidcraft_io::vfs::trash_entry(path).map_err(|e| EngineError::Other(e.to_string()))?;
-    retarget_open(s, open, from_canonical, &to);
     let reply = FileTrashResult { path: path.to_string(), trashed: true, from: Some(path.to_string()), to: Some(to), param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| bad("file.trash", e.to_string()))
 }
@@ -4106,16 +4110,21 @@ fn canonical_path(path: Option<&str>) -> Option<std::path::PathBuf> {
 /// folder that contained it moved. A path that cannot be resolved is left as it was.
 fn retarget_open(s: &mut Session, open: Option<std::path::PathBuf>, from: Option<std::path::PathBuf>, to: &str) {
     let (Some(open), Some(from)) = (open, from) else { return };
-    if open == from {
-        s.path = Some(to.to_string());
-        return;
-    }
-    if let Ok(rest) = open.strip_prefix(from)
+    let new_path = if open == from {
+        Some(to.to_string())
+    } else if let Ok(rest) = open.strip_prefix(from)
         && !rest.as_os_str().is_empty()
-        && let Some(text) = std::path::Path::new(to).join(rest).to_str()
     {
-        s.path = Some(text.to_string());
+        std::path::Path::new(to).join(rest).to_str().map(str::to_string)
+    } else {
+        None
+    };
+    let Some(new_path) = new_path else { return };
+    // A name borrowed from the file follows it (as after Save As); a name the user chose stays.
+    if let Some(old_path) = s.path.clone() {
+        s.follow_file_rename(&old_path, &new_path);
     }
+    s.path = Some(new_path);
 }
 
 /// `file.package` (#23178): the design with every link broken
