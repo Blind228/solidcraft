@@ -4,8 +4,9 @@
 //! (wgpu: WebGPU where the browser can start it, otherwise WebGL2, including a retry when the
 //! first surface fails). Build with `trunk build --release` from this
 //! directory (output in `dist/web`). URL flags: `?webgl` forces WebGL2 (remembered until
-//! `?webgpu`), `?sample` opens the sample part, `?embed=editor` runs it as an editing embed in a
-//! host page (no application bar or start page; nothing kept in the browser; #8517).
+//! `?webgpu`; phones and tablets start on WebGL2 unless `?webgpu` is given), `?sample` opens the
+//! sample part, `?embed=editor` runs it as an editing embed in a host page (no application bar or
+//! start page; nothing kept in the browser; #8517).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(target_arch = "wasm32")]
@@ -56,6 +57,16 @@ const FONTS: &str = "fonts";
 #[cfg(any(target_arch = "wasm32", test))]
 fn browser_switches_tabs(key: &str, ctrl: bool) -> bool {
     ctrl && key == "Tab"
+}
+
+/// Phones and tablets start on WebGL2 unless the visitor asked for WebGPU (`?webgpu`): Android
+/// Chrome can start WebGPU and then show a blank page, and WebGL2 is the path that is known to
+/// paint there. A touch screen on a desktop (no mobile user agent) keeps WebGPU. iPadOS reports
+/// itself as a Mac with touch points, as `disk::apple_touch` also treats it.
+#[cfg(any(target_arch = "wasm32", test))]
+fn prefers_webgl_by_default(user_agent: &str, touch_points: i32) -> bool {
+    let mobile_agent = ["Android", "iPhone", "iPad", "iPod", "Mobile"].iter().any(|m| user_agent.contains(m));
+    (mobile_agent && touch_points > 0) || disk::apple_touch(user_agent, touch_points)
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -1607,7 +1618,8 @@ mod web {
     /// has no query, so the choice has to outlive the page it was made on.
     const WEBGL_KEY: &str = "solidcraft.webgl"; // stored under crate::channel::key
 
-    /// Render with WebGL2: asked for now (`?webgl`, remembered) or before (until `?webgpu`).
+    /// Render with WebGL2: asked for now (`?webgl`, remembered) or before (until `?webgpu`), or a phone
+    /// or tablet (`prefers_webgl_by_default`; `?webgpu` overrides it for that visit).
     fn webgl() -> bool {
         let storage = crate::Launch::parse(&query()).persists().then(|| web_sys::window().and_then(|w| w.local_storage().ok().flatten())).flatten();
         let q = query();
@@ -1623,7 +1635,14 @@ mod web {
             }
             return false;
         }
-        storage.and_then(|s| s.get_item(&crate::channel::key(WEBGL_KEY)).ok().flatten()).is_some()
+        if storage.and_then(|s| s.get_item(&crate::channel::key(WEBGL_KEY)).ok().flatten()).is_some() {
+            return true;
+        }
+        // Not remembered: a visit to `?webgpu` on a phone is not kept, so the next one is back on WebGL2.
+        web_sys::window().is_some_and(|w| {
+            let nav = w.navigator();
+            crate::prefers_webgl_by_default(&nav.user_agent().unwrap_or_default(), nav.max_touch_points())
+        })
     }
 
     /// Install the GPU viewport the desktop's way: the scene is drawn offscreen with its own depth
@@ -2008,6 +2027,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phones_and_tablets_start_on_webgl() {
+        let pixel = "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36";
+        let desktop = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+        let ipad_as_mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
+        assert!(prefers_webgl_by_default(pixel, 5));
+        assert!(!prefers_webgl_by_default(desktop, 0));
+        assert!(!prefers_webgl_by_default(desktop, 10), "a touch screen alone does not make a phone");
+        assert!(prefers_webgl_by_default(ipad_as_mac, 5));
+        assert!(!prefers_webgl_by_default(ipad_as_mac, 0));
+    }
 
     #[test]
     fn server_paths_are_bounded_and_keep_their_storage_identity() {
