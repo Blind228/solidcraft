@@ -5,4 +5,8 @@
     #solidcraft_loading.done { opacity: 0; pointer-events: none; }
     #solidcraft_loading img { width: min(60vmin, 360px); height: auto; }
     #solidcraft_loading p, #solidcraft_loading_status { margin: 16px 24px 0; max-width: 36em; text-align: center; }
+    #solidcraft_fatal { position: fixed; inset: 0; z-index: 30; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      padding: 24px; color: #4a5060; font: 14px system-ui, sans-serif; background: #e8ebf0; text-align: center; }
+    #solidcraft_fatal p { margin: 0 0 16px; max-width: 36em; overflow-wrap: anywhere; }
+    #solidcraft_fatal button { font: inherit; padding: 8px 20px; }
     .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }

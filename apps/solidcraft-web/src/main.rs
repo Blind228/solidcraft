@@ -1700,12 +1700,33 @@ mod web {
         add("A browser with WebGPU or WebGL2 is required. Reload with ?webgl at the end of the address.");
     }
 
+    /// Show the page-sized "SolidCraft stopped" notice (index.html's window.__solidcraftFatal).
+    fn show_fatal(detail: &str) {
+        let Some(window) = web_sys::window() else { return };
+        let Ok(show) = js_sys::Reflect::get(window.as_ref(), &"__solidcraftFatal".into()) else { return };
+        let Some(show) = show.dyn_ref::<js_sys::Function>() else { return };
+        let _ = show.call1(&wasm_bindgen::JsValue::NULL, &wasm_bindgen::JsValue::from_str(detail));
+    }
+
+    /// A panic aborts the web build: the canvas stops where it is, and with the loading screen gone
+    /// that can look like a blank page. Say so instead. eframe's own hook (installed when the runner
+    /// is made) calls this one next, so the panic is still logged to the console.
+    fn install_panic_notice() {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let text = info.to_string();
+            show_fatal(&text.chars().take(500).collect::<String>());
+            previous(info);
+        }));
+    }
+
     /// Tell the loading script the app is up, so a later error does not replace the page.
     fn mark_started(window: &web_sys::Window) {
         let _ = js_sys::Reflect::set(window.as_ref(), &"__solidcraftStarted".into(), &wasm_bindgen::JsValue::TRUE);
     }
 
     pub fn start() {
+        install_panic_notice();
         eframe::WebLogger::init(log::LevelFilter::Info).ok();
         solidcraft_ui_egui::i18n::install();
         solidcraft_look::install_tables();

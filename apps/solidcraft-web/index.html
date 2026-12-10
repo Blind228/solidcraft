@@ -67,6 +67,26 @@
       const statusEl = () => document.getElementById("solidcraft_loading_status");
       const setStatus = (text) => { if (!appIsUp() && statusEl()) statusEl().textContent = text; };
       const mb = (n) => (n / 1048576).toFixed(n >= 10485760 ? 0 : 1);
+      // A stopped app (a Rust panic, a wasm trap) says so on a page of its own: the loading screen is
+      // gone by then, and a dead canvas would only look blank. The first message wins, so the panic's
+      // own text is not replaced by the generic trap that follows it.
+      const fatal = (message) => {
+        if (document.getElementById("solidcraft_fatal")) return;
+        const el = document.createElement("div");
+        el.id = "solidcraft_fatal";
+        el.setAttribute("role", "alert");
+        const text = document.createElement("p");
+        text.textContent = message;
+        const button = document.createElement("button");
+        button.textContent = "Reload";
+        button.addEventListener("click", () => location.reload());
+        el.append(text, button);
+        (document.body || document.documentElement).appendChild(el);
+      };
+      window.__solidcraftFatal = (detail) => fatal("SolidCraft stopped: " + detail);
+      const wasmTrap = (err, text) =>
+        (typeof WebAssembly !== "undefined" && WebAssembly.RuntimeError && err instanceof WebAssembly.RuntimeError) ||
+        /unreachable|memory access out of bounds|out of memory/i.test(text);
       const showError = (message) => {
         if (appIsUp()) return;
         const el = document.getElementById("solidcraft_loading");
@@ -83,12 +103,16 @@
       addEventListener("error", (event) => {
         const err = event.error;
         const name = err && err.name ? err.name + ": " : "";
-        showError("SolidCraft failed to load: " + name + ((err && err.message) || event.message || "unknown error"));
+        const text = (err && err.message) || event.message || "unknown error";
+        if (appIsUp() && wasmTrap(err, text)) fatal("SolidCraft stopped: " + name + text);
+        showError("SolidCraft failed to load: " + name + text);
       });
       addEventListener("unhandledrejection", (event) => {
         const reason = event.reason;
         const name = reason && reason.name ? reason.name + ": " : "";
-        showError("SolidCraft failed to load: " + name + ((reason && reason.message) || String(reason)));
+        const text = (reason && reason.message) || String(reason);
+        if (appIsUp() && wasmTrap(reason, text)) fatal("SolidCraft stopped: " + name + text);
+        showError("SolidCraft failed to load: " + name + text);
       });
       // Offline use and updates (sw.js; written into release builds by `cargo xtask web-offline`).
       const fetchFirst = window.fetch;
