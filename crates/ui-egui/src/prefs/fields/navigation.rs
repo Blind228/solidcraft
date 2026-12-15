@@ -134,8 +134,8 @@ macro_rules! navigation_preferences {
             /// Opt-in surface anchoring for the 3D mouse, navigation bridge and drag-zoom. The wheel
             /// and pinch retain their independent `zoom_to_cursor` preference.
             zoom_stop_at_model: bool = false, PAGE_NAVIGATION => check_id("prefs.zoom_stop_at_model");
-            /// The wheel zooms toward the point under the cursor (else toward the view's centre).
-            zoom_to_cursor: bool = false, PAGE_NAVIGATION => check("Zoom to the cursor", "The wheel zooms toward the point under the cursor (off: toward the view's center)");
+            /// The wheel zooms toward the point under the cursor. Off: toward the centre of the screen.
+            zoom_to_cursor: bool = false, PAGE_NAVIGATION => check("Zoom toward the cursor (off: toward the centre of the screen)", "Zoom toward the cursor (off: toward the centre of the screen)");
         }
     };
 }

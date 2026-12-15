@@ -7513,6 +7513,55 @@ mod view_key_tests {
         }
     }
 
+    /// Wheel zoom toward the cursor keeps that world point under the cursor. Toward the centre of
+    /// the screen (this fork's default) changes the distance and leaves the target where it is.
+    #[test]
+    fn wheel_zoom_holds_the_cursor_or_leaves_the_target() {
+        use super::*;
+        for perspective in [false, true] {
+            for to_cursor in [false, true] {
+                let mut h = crate::scenario::Harness::new();
+                h.app.ui.perspective = perspective;
+                h.app.preferences.zoom_to_cursor = to_cursor;
+                h.app.preferences.smooth_wheel_zoom = false;
+                h.app.preferences.zoom_stop_at_model = false;
+                h.app.preferences.zoom_reverse = false;
+                h.settle();
+                let rect = h.app.viewport.rect.expect("the viewport");
+                h.app.cam.distance = 400.0;
+                let cursor = pos2(rect.left() + rect.width() * 0.72, rect.top() + rect.height() * 0.38);
+                let before = h.app.cam.target;
+                let proj = projection(&h.app, rect);
+                let (origin, direction) = proj.ray(cursor);
+                let back = h.app.cam.back();
+                let along = direction.dot(back);
+                let t = (h.app.cam.target - origin).dot(back) / along;
+                let anchor = origin + direction * t;
+                let screen0 = proj.to_screen(anchor).expect("the anchor starts on screen");
+                assert!(
+                    (screen0.x - cursor.x).abs() < 0.05 && (screen0.y - cursor.y).abs() < 0.05,
+                    "perspective={perspective} cursor={to_cursor}: the anchor starts at {screen0:?}, not {cursor:?}"
+                );
+                for _ in 0..8 {
+                    h.call("ui.scroll", json!({"x": cursor.x, "y": cursor.y, "delta": -30.0}));
+                    h.settle();
+                }
+                assert!(
+                    h.app.cam.distance > 400.0,
+                    "perspective={perspective} cursor={to_cursor}: the wheel did not zoom out ({})",
+                    h.app.cam.distance
+                );
+                if to_cursor {
+                    let screen = projection(&h.app, rect).to_screen(anchor).expect("the anchor stays on screen");
+                    let (dx, dy) = ((screen.x - cursor.x).abs(), (screen.y - cursor.y).abs());
+                    assert!(dx < 0.05 && dy < 0.05, "perspective={perspective}: the point under the cursor drifted by {dx},{dy} px to {screen:?}");
+                } else {
+                    assert_eq!(h.app.cam.target, before, "perspective={perspective}: zoom toward the centre moved the target");
+                }
+            }
+        }
+    }
+
     /// #717: PageUp/PageDown and +/− zoom the view; the keys are reserved like the arrows, OS
     /// repeat does nothing, and a focused text field keeps them for typing.
     #[test]
