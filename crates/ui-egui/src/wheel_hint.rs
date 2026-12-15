@@ -49,6 +49,38 @@ const MAX_SCROLLS: u8 = 3;
 /// How long the notice stays when nobody points at it.
 pub(crate) const SHOW_SECONDS: f64 = 30.0;
 
+/// Whether one DOM sample is a notched wheel: `deltaMode` lines or pages, or [`hint`] saying so.
+pub fn event_is_notch(sample: &WheelSample) -> bool {
+    sample.line || hint(sample.delta_y, sample.wheel_delta_y) == Some(Verdict::Wheel)
+}
+
+/// One notch flag per `MouseWheel` in `events`, aligned with those events (a `Zoom` takes no slot).
+///
+/// eframe stores a wheel as the negation of the DOM `deltaX`/`deltaY`, cast to `f32`. Samples that
+/// became a pinch (`Zoom`) have no wheel event; a sample whose negated delta does not match is
+/// skipped. `None` is "no sample matched" (no hint). `Some(false)` matched a sample that is not a notch.
+pub fn notches_for_wheel_events(events: &[egui::Event], samples: &[WheelSample]) -> Vec<Option<bool>> {
+    const TOLERANCE: f32 = 0.05;
+    let mut out = Vec::new();
+    let mut sample_i = 0usize;
+    for event in events {
+        let egui::Event::MouseWheel { delta, .. } = event else { continue };
+        let mut found = None;
+        while sample_i < samples.len() {
+            let sample = &samples[sample_i];
+            sample_i += 1;
+            let sx = (-sample.delta_x) as f32;
+            let sy = (-sample.delta_y) as f32;
+            if (sx - delta.x).abs() <= TOLERANCE && (sy - delta.y).abs() <= TOLERANCE {
+                found = Some(event_is_notch(sample));
+                break;
+            }
+        }
+        out.push(found);
+    }
+    out
+}
+
 /// What the browser's hints say about a small point-mode step, before any timing.
 pub fn hint(delta_y: f64, wheel_delta_y: Option<f64>) -> Option<Verdict> {
     let legacy = wheel_delta_y?;
@@ -276,6 +308,24 @@ mod tests {
             assert_eq!(verdicts, vec![Verdict::Wheel], "{dy}");
         }
         assert!(run((0..3).map(|i| step(f64::from(i) * 0.016, 3.0))).is_empty(), "three steps are not enough");
+    }
+
+    #[test]
+    fn notches_follow_wheel_events_and_skip_pinches() {
+        let wheel = |dx, dy| egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(dx, dy),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+        };
+        let sample = |dx, dy, legacy, line| WheelSample { line, delta_x: dx, delta_y: dy, wheel_delta_y: legacy, bare: true, time: 0.0 };
+        // eframe stores the negation of the DOM delta.
+        let events = vec![wheel(0.0, -53.0), egui::Event::Zoom(1.1), wheel(0.0, -4.0)];
+        let samples = vec![sample(0.0, 53.0, Some(-120.0), false), sample(0.0, 10.0, Some(-30.0), false), sample(0.0, 4.0, Some(-12.0), false)];
+        assert_eq!(notches_for_wheel_events(&events, &samples), vec![Some(true), Some(false)]);
+        assert_eq!(notches_for_wheel_events(&[wheel(0.0, -1.0)], &[sample(0.0, 1.0, None, true)]), vec![Some(true)]);
+        assert_eq!(notches_for_wheel_events(&[wheel(0.0, -8.0)], &[]), vec![None]);
     }
 
     #[test]

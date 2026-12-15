@@ -1548,10 +1548,13 @@ mod web {
             // The browser's buttons are already right: a focus move inside the page lets go of none.
             solidcraft_ui_egui::window_chrome::release_stale_input_with_tracked_buttons(ctx, raw);
             let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
-            if let Some(delay) = self.wheel_gestures.update(raw, now, self.app.preferences.browser_scroll_wheel) {
+            // Samples are the DOM wheel events for this frame. Match them before `update` inserts
+            // the synthetic Start/End that bracket a swipe.
+            let samples = std::mem::take(&mut *self.wheel_samples.borrow_mut());
+            let notches = solidcraft_ui_egui::wheel_hint::notches_for_wheel_events(&raw.events, &samples);
+            if let Some(delay) = self.wheel_gestures.update(raw, now, self.app.preferences.browser_scroll_wheel, &notches) {
                 ctx.request_repaint_after(delay);
             }
-            let samples = std::mem::take(&mut *self.wheel_samples.borrow_mut());
             solidcraft_ui_egui::wheel_hint::feed(&mut self.app, ctx, &samples);
             if self.launch.persists() {
                 let theme = solidcraft_ui_egui::prefs::theme_drop_target(&self.app, ctx);

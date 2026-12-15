@@ -49,25 +49,39 @@ pub struct WebWheelGestures {
     last_scroll: Option<f64>,
     /// A bare vertical point delta of `WHEEL_STEP_MIN` or more is a wheel notch, not a swipe.
     wheel_steps: bool,
+    /// `Some(true)`: this scroll is a wheel until it goes idle. `Some(false)`: a swipe.
+    /// Classified once, on the first event of the run. A hi-res mouse wheel mixes step sizes
+    /// inside one scroll; re-deciding each event zoomed the large ones and panned the small ones.
+    run_is_wheel: Option<bool>,
 }
 
 impl Default for WebWheelGestures {
     fn default() -> Self {
-        Self { last_scroll: None, wheel_steps: true }
+        Self { last_scroll: None, wheel_steps: true, run_is_wheel: None }
     }
 }
 
 impl WebWheelGestures {
     /// Bracket point-mode swipes and return the delay until their idle timeout.
     ///
-    /// Browsers expose no device identity. A bare vertical delta of at least
-    /// `WHEEL_STEP_MIN` points is a wheel notch (browsers report about 100 points per notch,
-    /// scaled by page zoom and display scaling); smaller point deltas and horizontal input
-    /// start a swipe. Once started, larger deltas and momentum belong to that swipe too.
-    /// `Always zoom` also treats a bare vertical step of any size as a wheel step, so a
-    /// smooth-scrolling mouse wheel zooms; Shift and the navigation modifiers still pan. The other
-    /// two choices route as before (`wheel_hint` only asks whether to offer `Always zoom`).
-    pub fn update(&mut self, raw: &mut egui::RawInput, now: f64, mode: crate::prefs::BrowserScrollWheel) -> Option<std::time::Duration> {
+    /// Browsers expose no device identity. The first event of a scroll decides the run, and that
+    /// decision sticks until 0.1 s of idle. A wheel run never turns into a swipe mid-scroll, and a
+    /// swipe keeps later large deltas and momentum. A wheel step is a vertical point delta of at
+    /// least `WHEEL_STEP_MIN` (modifiers do not change that; browsers report about 100 points per
+    /// notch), a bare vertical step of any size when the mode is `Always zoom`, a bare vertical
+    /// point step whose `notches` entry is `Some(true)` (the DOM wheel said notched, or lines or
+    /// pages), or a line/page unit. `notches` lines up with this frame's `MouseWheel` events, not
+    /// `Zoom`; a missing entry is "no hint". Shift, horizontal and other modifiers still pan when
+    /// they open the run. Ctrl and pinch end a swipe and clear a wheel run. `End` is emitted only
+    /// for a swipe. With [`Self::every_point_swipes`] every point delta opens a swipe: size,
+    /// `Always zoom` and notch hints are ignored, and line units stay unbracketed.
+    pub fn update(
+        &mut self,
+        raw: &mut egui::RawInput,
+        now: f64,
+        mode: crate::prefs::BrowserScrollWheel,
+        notches: &[Option<bool>],
+    ) -> Option<std::time::Duration> {
         use egui::{Event, Modifiers, MouseWheelUnit, TouchPhase, Vec2};
         const IDLE: f64 = 0.1;
         const WHEEL_STEP_MIN: f32 = 40.0;
@@ -81,29 +95,78 @@ impl WebWheelGestures {
         let valid_time = now.is_finite() && now >= 0.0;
         let events = std::mem::take(&mut raw.events);
         if self.last_scroll.is_some_and(|last| !valid_time || now < last || now - last >= IDLE) {
-            raw.events.push(phase_event(TouchPhase::End));
+            if self.run_is_wheel == Some(false) {
+                raw.events.push(phase_event(TouchPhase::End));
+            }
             self.last_scroll = None;
+            self.run_is_wheel = None;
         }
+        let mut notch_i = 0usize;
         for event in events {
             match &event {
                 Event::MouseWheel { unit, delta, modifiers, .. } => {
                     let point = *unit == MouseWheelUnit::Point;
+                    let hint = notches.get(notch_i).copied().flatten();
+                    notch_i += 1;
                     let valid_delta = delta.is_finite() && *delta != Vec2::ZERO;
-                    let always_zoom = mode == crate::prefs::BrowserScrollWheel::AlwaysZoom && *modifiers == Modifiers::NONE;
-                    let step = self.wheel_steps && delta.x == 0.0 && (delta.y.abs() >= WHEEL_STEP_MIN || always_zoom);
-                    let swipe = valid_time && point && valid_delta && !modifiers.ctrl && (self.last_scroll.is_some() || !step);
-                    if swipe {
-                        if self.last_scroll.is_none() {
-                            raw.events.push(phase_event(TouchPhase::Start));
+                    let bare = *modifiers == Modifiers::NONE;
+                    // `wheel_steps` is false for a Windows touchpad: none of these may fire, or a
+                    // large point delta (or a notch hint) would stop bracketing swipes.
+                    let size_step = self.wheel_steps && delta.x == 0.0 && delta.y.abs() >= WHEEL_STEP_MIN;
+                    let always_zoom = self.wheel_steps && mode == crate::prefs::BrowserScrollWheel::AlwaysZoom && bare && delta.x == 0.0;
+                    let hint_step = self.wheel_steps && hint == Some(true) && bare && delta.x == 0.0 && point;
+                    let line_page = self.wheel_steps && !point;
+                    let wheel_step = (size_step || always_zoom || hint_step || line_page) && valid_delta && valid_time;
+                    let can_swipe = valid_time && point && valid_delta && !modifiers.ctrl;
+                    match self.run_is_wheel {
+                        Some(true) => {
+                            // Ctrl and a bad delta clear the run. Anything else, including a small
+                            // following step, stays a wheel and is not bracketed.
+                            if modifiers.ctrl || !valid_delta {
+                                self.last_scroll = None;
+                                self.run_is_wheel = None;
+                            } else if valid_time {
+                                self.last_scroll = Some(now);
+                            }
                         }
-                        self.last_scroll = Some(now);
-                    } else if self.last_scroll.take().is_some() {
-                        raw.events.push(phase_event(TouchPhase::End));
+                        Some(false) => {
+                            // A swipe keeps a later large point delta. Ctrl, a line/page wheel, a
+                            // bad delta or a bad time ends it; a line/page wheel then starts its own.
+                            let ends = modifiers.ctrl || !valid_delta || !point || !valid_time;
+                            if ends {
+                                raw.events.push(phase_event(TouchPhase::End));
+                                self.last_scroll = None;
+                                self.run_is_wheel = None;
+                                if line_page && valid_delta && valid_time && !modifiers.ctrl {
+                                    self.last_scroll = Some(now);
+                                    self.run_is_wheel = Some(true);
+                                }
+                            } else {
+                                self.last_scroll = Some(now);
+                            }
+                        }
+                        None => {
+                            // Ctrl on its own does not open a run. A size step ignores modifiers,
+                            // so Ctrl or Shift with a large vertical notch still takes the wheel path.
+                            let ctrl_blocks = modifiers.ctrl && !size_step;
+                            if wheel_step && !ctrl_blocks {
+                                self.last_scroll = Some(now);
+                                self.run_is_wheel = Some(true);
+                            } else if can_swipe {
+                                raw.events.push(phase_event(TouchPhase::Start));
+                                self.last_scroll = Some(now);
+                                self.run_is_wheel = Some(false);
+                            }
+                        }
                     }
                 }
                 // eframe converts browser pinch Ctrl+wheel to Zoom before the hook.
-                Event::Zoom(_) if self.last_scroll.take().is_some() => {
-                    raw.events.push(phase_event(TouchPhase::End));
+                Event::Zoom(_) => {
+                    if self.run_is_wheel == Some(false) {
+                        raw.events.push(phase_event(TouchPhase::End));
+                    }
+                    self.last_scroll = None;
+                    self.run_is_wheel = None;
                 }
                 _ => {}
             }
@@ -2890,7 +2953,7 @@ mod tests {
         gesture: &mut bool,
     ) -> (super::RawWheel, Vec<egui::Event>) {
         let mut raw = egui::RawInput { time: Some(time), events, focused: true, ..Default::default() };
-        let _ = state.update(&mut raw, time, crate::prefs::BrowserScrollWheel::Automatic);
+        let _ = state.update(&mut raw, time, crate::prefs::BrowserScrollWheel::Automatic, &[]);
         let events = raw.events.clone();
         let mut input = egui::InputState::default();
         input.events = raw.events;
@@ -3106,7 +3169,7 @@ mod tests {
             for index in 0..4 {
                 let time = f64::from(index) * 0.016;
                 let mut raw = egui::RawInput { time: Some(time), events: vec![web_wheel(Point, vec2(0.0, 3.0), modifiers)], ..Default::default() };
-                state.update(&mut raw, time, mode);
+                state.update(&mut raw, time, mode, &[]);
                 let mut input = egui::InputState::default();
                 input.events = raw.events;
                 let wheel = super::immediate_wheel(
@@ -3139,7 +3202,7 @@ mod tests {
             assert_eq!(starts, usize::from(time == 0.0));
         }
         let delay = state
-            .update(&mut egui::RawInput::default(), 0.10, crate::prefs::BrowserScrollWheel::Automatic)
+            .update(&mut egui::RawInput::default(), 0.10, crate::prefs::BrowserScrollWheel::Automatic, &[])
             .expect("schedule the idle end even without more input");
         assert!((delay.as_secs_f64() - 0.09).abs() < 1e-9);
         web_frame(&mut state, 0.18, vec![], &mut gesture);
@@ -3208,34 +3271,45 @@ mod tests {
 
     #[test]
     fn web_wheel_steps_and_pinch_keep_zooming() {
-        use egui::{Modifiers, MouseWheelUnit::*, vec2};
-        for (unit, delta, mods) in [
-            (Point, vec2(0.0, 120.0), Modifiers::NONE),
-            (Point, vec2(0.0, -100.0), Modifiers::NONE),
-            (Point, vec2(0.0, 125.0), Modifiers::NONE),
-            (Point, vec2(0.0, -111.111), Modifiers::NONE),
-            (Line, vec2(1.0, 3.0), Modifiers::NONE),
-            (Page, vec2(0.0, 1.0), Modifiers::NONE),
-            (Point, vec2(0.0, 2.5), Modifiers::CTRL),
+        use egui::{Modifiers, MouseWheelUnit::*, TouchPhase, vec2};
+        // A run that starts as a wheel (large point, line, or page) stays a wheel: a small point
+        // 10 ms later zooms and does not open a swipe.
+        for (unit, delta) in [
+            (Point, vec2(0.0, 120.0)),
+            (Point, vec2(0.0, -100.0)),
+            (Point, vec2(0.0, 125.0)),
+            (Point, vec2(0.0, -111.111)),
+            (Line, vec2(1.0, 3.0)),
+            (Page, vec2(0.0, 1.0)),
         ] {
             let mut state = super::WebWheelGestures::default();
             let mut gesture = false;
-            let event = web_wheel(unit, delta, mods);
+            let event = web_wheel(unit, delta, Modifiers::NONE);
             let (wheel, events) = web_frame(&mut state, 0.0, vec![event.clone()], &mut gesture);
-            assert_eq!(events, vec![event.clone()]);
-            assert_eq!(wheel.pan, egui::Vec2::ZERO);
-            if !mods.ctrl {
-                assert_ne!(wheel.zoom, 0.0);
-            }
-            web_frame(&mut state, 0.01, vec![web_wheel(Point, vec2(0.0, 2.5), Modifiers::NONE)], &mut gesture);
-            assert!(gesture);
-            let (wheel, _) = web_frame(&mut state, 0.02, vec![event], &mut gesture);
-            // Point steps can occur during a swipe; explicit line/page wheels and Ctrl cannot.
-            if unit != Point || mods.ctrl {
-                assert!(!gesture);
-                assert_eq!(wheel.pan, egui::Vec2::ZERO);
-            }
+            assert_eq!(events, vec![event.clone()], "{unit:?} {delta:?}");
+            assert_eq!(wheel.pan, egui::Vec2::ZERO, "{unit:?} {delta:?}");
+            assert_ne!(wheel.zoom, 0.0, "{unit:?} {delta:?}");
+            assert!(!gesture, "{unit:?} {delta:?}");
+            let (wheel, events) = web_frame(&mut state, 0.01, vec![web_wheel(Point, vec2(0.0, 2.5), Modifiers::NONE)], &mut gesture);
+            assert!(!gesture, "{unit:?} {delta:?} turned into a swipe");
+            assert_eq!(wheel.pan, egui::Vec2::ZERO, "{unit:?} {delta:?}");
+            assert_ne!(wheel.zoom, 0.0, "{unit:?} {delta:?}");
+            assert!(events.iter().all(|e| !matches!(e, egui::Event::MouseWheel { phase: TouchPhase::Start, .. })), "{unit:?} {delta:?}: {events:?}");
         }
+        // Ctrl on its own does not classify a run. A following small point starts a swipe, and a
+        // later Ctrl ends it.
+        let mut state = super::WebWheelGestures::default();
+        let mut gesture = false;
+        let ctrl = web_wheel(Point, vec2(0.0, 2.5), Modifiers::CTRL);
+        let (wheel, events) = web_frame(&mut state, 0.0, vec![ctrl.clone()], &mut gesture);
+        assert_eq!(events, vec![ctrl.clone()]);
+        assert!(!gesture);
+        assert_eq!(wheel.pan, egui::Vec2::ZERO);
+        web_frame(&mut state, 0.01, vec![web_wheel(Point, vec2(0.0, 2.5), Modifiers::NONE)], &mut gesture);
+        assert!(gesture);
+        let (wheel, _) = web_frame(&mut state, 0.02, vec![ctrl], &mut gesture);
+        assert!(!gesture);
+        assert_eq!(wheel.pan, egui::Vec2::ZERO);
         let mut state = super::WebWheelGestures::default();
         let mut gesture = false;
         web_frame(&mut state, 0.0, vec![web_wheel(Point, vec2(0.0, 2.5), Modifiers::NONE)], &mut gesture);
@@ -3246,6 +3320,131 @@ mod tests {
         let mut input = egui::InputState::default();
         input.events = events;
         assert!((super::pinch_factor(&input, egui::InputOptions::default(), 600.0, None) - 1.1).abs() < 1e-6);
+    }
+
+    /// A hi-res mouse wheel mixes step sizes inside one scroll. The run is classified on the first
+    /// event, so the small ones zoom too, in Automatic and in Always zoom.
+    #[test]
+    fn mixed_size_vertical_wheel_only_zooms() {
+        use egui::{Modifiers, MouseWheelUnit::Point, vec2};
+        let deltas = [53.3_f32, 12.5, 100.0, 7.5, 40.0];
+        for mode in [crate::prefs::BrowserScrollWheel::Automatic, crate::prefs::BrowserScrollWheel::AlwaysZoom] {
+            let mut state = super::WebWheelGestures::default();
+            let mut gesture = false;
+            let mut time = 0.0;
+            for (index, dy) in deltas.iter().copied().enumerate() {
+                if index > 0 {
+                    time += 0.008 + f64::from(index as u32) * 0.002;
+                }
+                let mut raw =
+                    egui::RawInput { time: Some(time), events: vec![web_wheel(Point, vec2(0.0, dy), Modifiers::NONE)], ..Default::default() };
+                state.update(&mut raw, time, mode, &[]);
+                let mut input = egui::InputState::default();
+                input.events = raw.events;
+                let wheel = super::immediate_wheel(
+                    &input,
+                    egui::InputOptions::default(),
+                    600.0,
+                    &mut gesture,
+                    &mut false,
+                    &mut Default::default(),
+                    crate::prefs::TrackpadScroll::Pans,
+                    Some(Modifiers::COMMAND),
+                );
+                assert_eq!(wheel.pan, egui::Vec2::ZERO, "{mode:?} step {dy}");
+                assert_eq!(wheel.mouse_pan, egui::Vec2::ZERO, "{mode:?} step {dy}");
+                assert_ne!(wheel.zoom, 0.0, "{mode:?} step {dy}");
+                assert!(!gesture, "{mode:?} step {dy}");
+            }
+            let mut raw = egui::RawInput::default();
+            state.update(&mut raw, time + 0.2, mode, &[]);
+            assert!(raw.events.is_empty(), "{mode:?}: a wheel run goes idle without an End");
+        }
+    }
+
+    /// A DOM notch hint makes a small first step a wheel, and the rest of that run stays one.
+    #[test]
+    fn a_notch_hint_keeps_a_small_wheel_zooming() {
+        use egui::{Modifiers, MouseWheelUnit::Point, vec2};
+        let mut state = super::WebWheelGestures::default();
+        let mut gesture = false;
+        for (time, dy, hint) in [(0.0, 12.5, Some(true)), (0.012, 7.5, None)] {
+            let mut raw = egui::RawInput { time: Some(time), events: vec![web_wheel(Point, vec2(0.0, dy), Modifiers::NONE)], ..Default::default() };
+            state.update(&mut raw, time, crate::prefs::BrowserScrollWheel::Automatic, &[hint]);
+            let mut input = egui::InputState::default();
+            input.events = raw.events;
+            let wheel = super::immediate_wheel(
+                &input,
+                egui::InputOptions::default(),
+                600.0,
+                &mut gesture,
+                &mut false,
+                &mut Default::default(),
+                crate::prefs::TrackpadScroll::Pans,
+                Some(Modifiers::COMMAND),
+            );
+            assert_eq!(wheel.pan, egui::Vec2::ZERO, "{dy}");
+            assert_ne!(wheel.zoom, 0.0, "{dy}");
+            assert!(!gesture, "{dy}");
+        }
+        // The same small step with no hint, and a Windows touchpad even with a hint, still pans.
+        let mut state = super::WebWheelGestures::default();
+        let mut gesture = false;
+        let (wheel, _) = web_frame(&mut state, 0.0, vec![web_wheel(Point, vec2(0.0, 12.5), Modifiers::NONE)], &mut gesture);
+        assert_eq!(wheel.zoom, 0.0);
+        assert_ne!(wheel.pan, egui::Vec2::ZERO);
+        let mut state = super::WebWheelGestures::every_point_swipes();
+        let mut gesture = false;
+        let mut raw = egui::RawInput { time: Some(0.0), events: vec![web_wheel(Point, vec2(0.0, 12.5), Modifiers::NONE)], ..Default::default() };
+        state.update(&mut raw, 0.0, crate::prefs::BrowserScrollWheel::AlwaysZoom, &[Some(true)]);
+        let mut input = egui::InputState::default();
+        input.events = raw.events;
+        let wheel = super::immediate_wheel(
+            &input,
+            egui::InputOptions::default(),
+            600.0,
+            &mut gesture,
+            &mut false,
+            &mut Default::default(),
+            crate::prefs::TrackpadScroll::Pans,
+            Some(Modifiers::COMMAND),
+        );
+        assert!(gesture);
+        assert_eq!(wheel.zoom, 0.0);
+        assert_eq!(wheel.pan, vec2(0.0, 12.5));
+    }
+
+    /// A trackpad swipe (small deltas with a sideways component, no notch hint) still pans, and a
+    /// later large delta stays in that swipe.
+    #[test]
+    fn a_trackpad_swipe_with_sideways_drift_still_pans() {
+        use egui::{Modifiers, MouseWheelUnit::Point, vec2};
+        let mut state = super::WebWheelGestures::default();
+        let mut gesture = false;
+        let deltas = [vec2(2.0, 6.0), vec2(1.5, 8.0), vec2(0.5, 100.0)];
+        let mut time = 0.0;
+        for (index, delta) in deltas.into_iter().enumerate() {
+            if index > 0 {
+                time += 0.012;
+            }
+            let mut raw = egui::RawInput { time: Some(time), events: vec![web_wheel(Point, delta, Modifiers::NONE)], ..Default::default() };
+            state.update(&mut raw, time, crate::prefs::BrowserScrollWheel::Automatic, &[None]);
+            let mut input = egui::InputState::default();
+            input.events = raw.events;
+            let wheel = super::immediate_wheel(
+                &input,
+                egui::InputOptions::default(),
+                600.0,
+                &mut gesture,
+                &mut false,
+                &mut Default::default(),
+                crate::prefs::TrackpadScroll::Pans,
+                Some(Modifiers::COMMAND),
+            );
+            assert_eq!(wheel.pan, delta, "{delta:?}");
+            assert_eq!(wheel.zoom, 0.0, "{delta:?}");
+            assert!(gesture, "{delta:?}");
+        }
     }
 
     #[test]
