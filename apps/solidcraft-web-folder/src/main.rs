@@ -230,8 +230,55 @@ fn move_item(root: &Path, name: &str, path: &Path, destination: Option<&str>) ->
     empty(204)
 }
 
+const SHARED_PREFS: &str = ".solidcraft-preferences.json";
+
+/// GET, HEAD and PUT of the shared navigation file at the folder root. It stays out of `valid`,
+/// so listings, DELETE, MOVE and MKCOL still refuse it, and every other dotfile stays refused.
+fn shared_prefs(root: &Path, method: &str, headers: &[(String, String)], body: &[u8]) -> io::Result<Reply> {
+    let path = resolve(root, SHARED_PREFS)?;
+    let header = |key: &str| headers.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str());
+    match method {
+        "OPTIONS" => empty(204),
+        "GET" | "HEAD" => {
+            let bytes = read_file(&path)?;
+            Ok((200, etag(&bytes), bytes))
+        }
+        "PUT" if !is_real_dir(&path) => {
+            let previous = match read_file(&path) {
+                Ok(bytes) => Some(etag(&bytes)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            let stale = header("if-match").is_some_and(|value| previous.as_deref() != Some(value));
+            let exists = header("if-none-match") == Some("*") && previous.is_some();
+            if stale || exists {
+                return empty(412);
+            }
+            let temp = path.with_file_name(format!(
+                ".solidcraft-write-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+            ));
+            let result = (|| {
+                let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+                file.write_all(body)?;
+                file.sync_all()?;
+                fs::rename(&temp, &path)
+            })();
+            let _ = fs::remove_file(&temp);
+            result?;
+            Ok((if previous.is_some() { 204 } else { 201 }, etag(body), Vec::new()))
+        }
+        "DELETE" | "MOVE" | "MKCOL" => empty(400),
+        _ => empty(405),
+    }
+}
+
 fn handle(root: &Path, method: &str, uri: &str, headers: &[(String, String)], body: &[u8]) -> io::Result<Reply> {
     let uri = uri.strip_suffix('/').unwrap_or(uri);
+    if uri == "/designs/.solidcraft-preferences.json" {
+        return shared_prefs(root, method, headers, body);
+    }
     let name = if uri == "/designs" {
         String::new()
     } else {
@@ -436,6 +483,30 @@ mod tests {
         assert!(root.join(".trash").is_dir());
         let listed = String::from_utf8(call(&root, "GET", "/designs/", &[], b"").2).unwrap();
         assert!(!listed.contains(".trash"), "{listed}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_navigation_preferences_are_readable_and_hidden_from_the_listing() {
+        let root = root();
+        assert_eq!(call(&root, "GET", "/designs/.solidcraft-preferences.json", &[], b"").0, 404);
+        assert_eq!(call(&root, "PUT", "/designs/.solidcraft-preferences.json", &[], b"{\"zoom_to_cursor\":false}").0, 201);
+        let (status, _, bytes) = call(&root, "GET", "/designs/.solidcraft-preferences.json", &[], b"");
+        assert_eq!(status, 200);
+        assert_eq!(bytes, b"{\"zoom_to_cursor\":false}");
+        let (head, _, head_body) = call(&root, "HEAD", "/designs/.solidcraft-preferences.json", &[], b"");
+        assert_eq!(head, 200);
+        assert!(head_body.is_empty() || head_body == bytes);
+        let listed = String::from_utf8(call(&root, "GET", "/designs/", &[], b"").2).unwrap();
+        assert!(!listed.contains("solidcraft-preferences"), "{listed}");
+        assert_eq!(call(&root, "DELETE", "/designs/.solidcraft-preferences.json", &[], b"").0, 400);
+        assert_eq!(call(&root, "MOVE", "/designs/.solidcraft-preferences.json", &[("Destination", "/designs/moved.json")], b"").0, 400);
+        assert_eq!(call(&root, "MKCOL", "/designs/.solidcraft-preferences.json", &[], b"").0, 400);
+        assert_eq!(fs::read(root.join(".solidcraft-preferences.json")).unwrap(), b"{\"zoom_to_cursor\":false}");
+        assert!(!root.join("moved.json").exists());
+        assert_eq!(call(&root, "GET", "/designs/.other", &[], b"").0, 400);
+        assert_eq!(call(&root, "PUT", "/designs/Parts/.solidcraft-preferences.json", &[], b"nope").0, 400);
+        assert_eq!(call(&root, "OPTIONS", "/designs/.solidcraft-preferences.json", &[], b"").0, 204);
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -498,10 +498,12 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "preferences",
             "Read or set preferences",
             "The desktop app's display and unit preferences: default_units, theme, language, up_axis, ui_scale, zoom_to_cursor, \
-             smooth_wheel_zoom and show_frame_rate. With no arguments, reads them back. With arguments, sets the named ones and returns \
-             them. Kept between runs. Any other key is refused, so this tool cannot change plugin access, graphics, file limits, signing or \
-             file paths, open dialogs or change the current design. Needs the desktop app: headless returns an error. External MCP clients \
-             only; not available in the in-app Assistant.",
+             smooth_wheel_zoom, show_frame_rate, browser_scroll_wheel, zoom_reverse and wheel_zoom_speed. With no arguments, reads them \
+             back. With arguments, sets the named ones and returns them. Kept between runs. Any other key is refused, so this tool cannot \
+             change plugin access, graphics, file limits, signing or file paths, open dialogs or change the current design. A headless \
+             server with an --allow-path reads and writes only the shared navigation preferences (zoom_to_cursor, browser_scroll_wheel, \
+             smooth_wheel_zoom, zoom_reverse, wheel_zoom_speed) in .solidcraft-preferences.json at that folder's root. Without an \
+             allow-path, headless returns an error. External MCP clients only; not available in the in-app Assistant.",
             json!({
                 "type": "object",
                 "properties": {},
@@ -926,8 +928,19 @@ fn text_result(v: &Value, is_error: bool, opts: Options) -> Value {
 /// The preferences an external AI client may read and set through the `preferences` tool (#3704): display and unit
 /// settings only. Everything else `ui.prefs` knows (plugin grants, graphics, file limits, the signing key, file paths)
 /// stays with the person.
-const AGENT_PREFERENCES: &[&str] =
-    &["default_units", "theme", "language", "up_axis", "ui_scale", "zoom_to_cursor", "smooth_wheel_zoom", "show_frame_rate"];
+const AGENT_PREFERENCES: &[&str] = &[
+    "default_units",
+    "theme",
+    "language",
+    "up_axis",
+    "ui_scale",
+    "zoom_to_cursor",
+    "smooth_wheel_zoom",
+    "show_frame_rate",
+    "browser_scroll_wheel",
+    "zoom_reverse",
+    "wheel_zoom_speed",
+];
 
 /// Per-call MCP execution context: an optional progress reporter (`_meta.progressToken`) and an
 /// out-of-band cancellation flag (`notifications/cancelled`).
@@ -1714,7 +1727,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         }
         "preferences" => {
             if !b.has_ui() {
-                return Err("preferences: needs the desktop app (headless has no preferences window)".into());
+                return crate::shared_prefs::headless(a);
             }
             if let Some(key) = a.keys().find(|key| !AGENT_PREFERENCES.contains(&key.as_str())) {
                 return Err(format!(

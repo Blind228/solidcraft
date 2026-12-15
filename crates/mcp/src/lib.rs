@@ -21,6 +21,7 @@ mod plugin_tools;
 mod prompts;
 mod resources;
 mod server;
+mod shared_prefs;
 mod skill_reference;
 mod tools;
 
@@ -110,6 +111,11 @@ pub fn scratch_dir() -> Option<PathBuf> {
             })
         })
         .clone()
+}
+
+/// The scratch folder, when this process has already created one. Looking it up does not create it.
+pub fn scratch_dir_cached() -> Option<PathBuf> {
+    SCRATCH_DIR.get().and_then(Clone::clone)
 }
 
 /// Best-effort cleanup at process shutdown, after all MCP activity has stopped. Only remove

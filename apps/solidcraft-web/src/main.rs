@@ -38,6 +38,8 @@ mod pointer_stream;
 #[cfg(any(target_arch = "wasm32", test))]
 mod server;
 #[cfg(any(target_arch = "wasm32", test))]
+mod shared_nav;
+#[cfg(any(target_arch = "wasm32", test))]
 mod space_mouse;
 #[cfg(target_arch = "wasm32")]
 mod tickets;
@@ -448,6 +450,30 @@ mod web {
         on_visibility.forget();
     }
 
+    /// Re-read the shared navigation file when the tab is shown again or the window is focused,
+    /// so a change made through MCP reaches an open tab without a reload.
+    fn watch_shared_nav(window: &web_sys::Window) {
+        let on_visibility = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(|_: web_sys::Event| {
+            let hidden = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| js_sys::Reflect::get(&d, &"visibilityState".into()).ok())
+                .and_then(|v| v.as_string())
+                .is_some_and(|state| state == "hidden");
+            if !hidden {
+                crate::shared_nav::request_refresh();
+            }
+        });
+        let on_focus = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(|_: web_sys::Event| {
+            crate::shared_nav::request_refresh();
+        });
+        if let Some(document) = window.document() {
+            let _ = document.add_event_listener_with_callback("visibilitychange", on_visibility.as_ref().unchecked_ref());
+        }
+        let _ = window.add_event_listener_with_callback("focus", on_focus.as_ref().unchecked_ref());
+        on_visibility.forget();
+        on_focus.forget();
+    }
+
     /// One open design followed for its kept copy: its revision, when that last changed, and since
     /// when its copy has lacked a change (`None`: current, or being written).
     struct Track {
@@ -568,6 +594,9 @@ mod web {
         pointer_stream: Rc<std::cell::RefCell<solidcraft_ui_egui::input_sources::PointerFrame>>,
         /// The settings this tab wrote or loaded last, and those another tab wrote since (#8644).
         prefs_writer: crate::PrefsWriter,
+        /// Shared navigation preferences (`.solidcraft-preferences.json` on the server folder).
+        shared_nav: crate::shared_nav::Sync,
+        shared_nav_events: Rc<std::cell::RefCell<Vec<crate::shared_nav::Event>>>,
         prefs_warning: Option<String>,
         other_tab_prefs: PrefsInbox,
         /// The open designs followed for their kept copy, by `Session::uid` (#10220).
@@ -623,6 +652,99 @@ mod web {
             if !matches!(stored, Some(Ok(()))) {
                 log::warn!("settings: the browser's storage did not take them; they are saved again later");
                 self.prefs_writer = crate::PrefsWriter::default();
+            }
+        }
+
+        /// Write the settings the shared file just applied, including on a frame with no input.
+        fn persist_shared_prefs(&mut self) {
+            let Some(prefs) = self.persisted_prefs(Self::stored_prefs) else { return };
+            let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &prefs));
+            if matches!(stored, Some(Ok(()))) {
+                self.prefs_writer.loaded(prefs);
+            }
+        }
+
+        /// Fetch the shared navigation file once the server folder is up, apply it over this
+        /// browser's settings, and write it back when one of its keys changes. A tab that becomes
+        /// visible or focused reads the file again, so an MCP edit arrives without a reload.
+        fn sync_shared_nav(&mut self, ctx: &egui::Context) {
+            if !self.launch.persists() || !self.files.server.enabled.get() {
+                return;
+            }
+            if crate::shared_nav::take_refresh() {
+                self.shared_nav.note_refresh();
+            }
+            let events = std::mem::take(&mut *self.shared_nav_events.borrow_mut());
+            let time = ctx.input(|input| input.time);
+            for event in events {
+                self.on_shared_nav(event, time);
+            }
+            let current = crate::shared_nav::canonical(&self.app.preferences);
+            if self.shared_nav.should_put(&current, time) {
+                let body = crate::shared_nav::file_bytes(&self.app.preferences);
+                self.shared_nav.begin_put(current.clone());
+                let inbox = self.shared_nav_events.clone();
+                let ctx = ctx.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let ok = crate::server::put_shared_prefs(&body).await.is_ok();
+                    inbox.borrow_mut().push(crate::shared_nav::Event::Put { sent: current, ok });
+                    ctx.request_repaint();
+                });
+            } else if self.shared_nav.wants_fetch() {
+                self.shared_nav.begin_fetch(current);
+                let inbox = self.shared_nav_events.clone();
+                let ctx = ctx.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let event = match crate::server::fetch_shared_prefs().await {
+                        Ok(Some(bytes)) => crate::shared_nav::Event::File(bytes),
+                        Ok(None) => crate::shared_nav::Event::Missing,
+                        Err(error) => crate::shared_nav::Event::Failed(error),
+                    };
+                    inbox.borrow_mut().push(event);
+                    ctx.request_repaint();
+                });
+            }
+        }
+
+        fn on_shared_nav(&mut self, event: crate::shared_nav::Event, time: f64) {
+            match event {
+                crate::shared_nav::Event::Missing => {
+                    let current = crate::shared_nav::canonical(&self.app.preferences);
+                    self.shared_nav.finish_missing(&current);
+                }
+                crate::shared_nav::Event::Failed(error) => {
+                    log::warn!("shared navigation preferences: {error}");
+                    self.shared_nav.finish_failed();
+                }
+                crate::shared_nav::Event::File(bytes) => {
+                    let current = crate::shared_nav::canonical(&self.app.preferences);
+                    if self.shared_nav.finish_fetch(&current) == crate::shared_nav::FetchOutcome::Apply {
+                        let applied = match crate::shared_nav::patch_from_bytes(&bytes) {
+                            Some(patch) if patch.as_object().is_some_and(|object| !object.is_empty()) => {
+                                solidcraft_ui_egui::prefs::set(&mut self.app, &patch).is_ok()
+                            }
+                            Some(_) => true,
+                            None => false,
+                        };
+                        let after = crate::shared_nav::canonical(&self.app.preferences);
+                        if applied {
+                            self.shared_nav.applied(after);
+                            self.persist_shared_prefs();
+                        } else {
+                            log::warn!("shared navigation preferences were not applied");
+                            self.shared_nav.note_kept(&after);
+                        }
+                    } else {
+                        let current = crate::shared_nav::canonical(&self.app.preferences);
+                        self.shared_nav.note_kept(&current);
+                    }
+                }
+                crate::shared_nav::Event::Put { sent, ok } => {
+                    if !ok {
+                        log::warn!("shared navigation preferences were not saved to the server folder");
+                    }
+                    self.shared_nav.finish_put(&sent, ok, time);
+                }
             }
         }
 
@@ -1537,6 +1659,7 @@ mod web {
             self.api.poll();
             self.space_mouse.logic(&mut self.app, ctx);
             self.files_tick(ctx);
+            self.sync_shared_nav(ctx);
             self.store_view_memory();
             self.files.suppress_recovery_after_leave.set(crate::suppress_recovery_after_leave(&self.app.preferences));
             UNSAVED.with(|u| u.set(self.asks_before_unload()));
@@ -1966,6 +2089,8 @@ mod web {
                             mouse_buttons,
                             pointer_stream,
                             prefs_writer: crate::PrefsWriter::default(),
+                            shared_nav: crate::shared_nav::Sync::default(),
+                            shared_nav_events: Rc::new(std::cell::RefCell::new(Vec::new())),
                             prefs_warning: None,
                             other_tab_prefs,
                             keep_track: Default::default(),
@@ -1983,6 +2108,7 @@ mod web {
                     mark_started(&window);
                     if crate::Launch::parse(&query()).persists() {
                         keep_when_hidden(&window, &runner);
+                        watch_shared_nav(&window);
                     }
                     break result;
                 }

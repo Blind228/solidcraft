@@ -203,6 +203,29 @@ pub fn restore(files: &Rc<Files>, engine: &str) {
     });
 }
 
+const SHARED_PREFS_URL: &str = "/designs/.solidcraft-preferences.json";
+
+/// The shared navigation file. `Ok(None)` is a 404: there is nothing to apply.
+pub async fn fetch_shared_prefs() -> Result<Option<Vec<u8>>, String> {
+    let response = request("GET", SHARED_PREFS_URL, None, None).await?;
+    if response.status() == 404 {
+        return Ok(None);
+    }
+    if !response.ok() {
+        return Err(format!("Shared preferences: HTTP {}", response.status()));
+    }
+    body(&response, 64 * 1024).await.map(Some)
+}
+
+/// Replace the shared navigation file. The body is only those keys.
+pub async fn put_shared_prefs(bytes: &[u8]) -> Result<(), String> {
+    let response = request("PUT", SHARED_PREFS_URL, Some(bytes), None).await?;
+    if !response.ok() {
+        return Err(format!("Shared preferences: HTTP {}", response.status()));
+    }
+    Ok(())
+}
+
 pub async fn available() -> bool {
     request("OPTIONS", ENDPOINT, None, None)
         .await
