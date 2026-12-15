@@ -13,7 +13,8 @@ macro_rules! navigation_preferences {
             /// Off: the arrows always turn the view, as before.
             browser_arrow_keys: bool = true, PAGE_NAVIGATION => check_tr("prefs.browser_arrow_keys");
             /// Browser-only wheel classification; native platforms keep their scroll phases.
-            browser_scroll_wheel: BrowserScrollWheel = BrowserScrollWheel::Automatic, PAGE_NAVIGATION;
+            /// This fork defaults to always zoom (a desktop mouse). Trackpad users can choose Automatic.
+            browser_scroll_wheel: BrowserScrollWheel = BrowserScrollWheel::AlwaysZoom, PAGE_NAVIGATION;
             /// The browser's one-time question to make a smooth mouse wheel zoom was answered "don't ask again".
             browser_wheel_hint_dismissed: bool = false, PAGE_NAVIGATION;
             /// Opt in to rotation through both poles with roll, without the Shift axis-snap spring.
@@ -134,7 +135,7 @@ macro_rules! navigation_preferences {
             /// and pinch retain their independent `zoom_to_cursor` preference.
             zoom_stop_at_model: bool = false, PAGE_NAVIGATION => check_id("prefs.zoom_stop_at_model");
             /// The wheel zooms toward the point under the cursor (else toward the view's centre).
-            zoom_to_cursor: bool = true, PAGE_NAVIGATION => check("Zoom to the cursor", "The wheel zooms toward the point under the cursor (off: toward the view's center)");
+            zoom_to_cursor: bool = false, PAGE_NAVIGATION => check("Zoom to the cursor", "The wheel zooms toward the point under the cursor (off: toward the view's center)");
         }
     };
 }

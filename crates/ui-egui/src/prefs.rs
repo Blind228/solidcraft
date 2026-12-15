@@ -5714,25 +5714,25 @@ mod tests {
 
     #[test]
     fn browser_scroll_wheel_roundtrips_validates_and_resets() {
-        assert_eq!(Prefs::default().browser_scroll_wheel, BrowserScrollWheel::Automatic);
-        assert_eq!(lenient(&json!({})).browser_scroll_wheel, BrowserScrollWheel::Automatic);
+        assert_eq!(Prefs::default().browser_scroll_wheel, BrowserScrollWheel::AlwaysZoom);
+        assert_eq!(lenient(&json!({})).browser_scroll_wheel, BrowserScrollWheel::AlwaysZoom);
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         let initial = control(&mut app, &json!({})).unwrap();
-        assert_eq!(initial["browser_scroll_wheel"], "automatic");
-        control(&mut app, &json!({"open":"Navigation", "browser_scroll_wheel":"always_zoom", "button":"apply"})).unwrap();
-        assert!(app.preferences.browser_wheel_always_zooms());
+        assert_eq!(initial["browser_scroll_wheel"], "always_zoom");
+        control(&mut app, &json!({"open":"Navigation", "browser_scroll_wheel":"automatic", "button":"apply"})).unwrap();
+        assert!(!app.preferences.browser_wheel_always_zooms());
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&app.prefs());
-        assert_eq!(restored.preferences.browser_scroll_wheel, BrowserScrollWheel::AlwaysZoom);
+        assert_eq!(restored.preferences.browser_scroll_wheel, BrowserScrollWheel::Automatic);
         for invalid in [json!("future"), json!(""), json!(42), json!(null)] {
             assert!(set(&mut app, &json!({"browser_scroll_wheel": invalid})).is_err());
-            assert_eq!(app.preferences.browser_scroll_wheel, BrowserScrollWheel::AlwaysZoom);
-            assert_eq!(lenient(&json!({"browser_scroll_wheel": invalid})).browser_scroll_wheel, BrowserScrollWheel::Automatic);
+            assert_eq!(app.preferences.browser_scroll_wheel, BrowserScrollWheel::Automatic);
+            assert_eq!(lenient(&json!({"browser_scroll_wheel": invalid})).browser_scroll_wheel, BrowserScrollWheel::AlwaysZoom);
         }
         control(&mut app, &json!({"open":"Navigation", "button":"defaults"})).unwrap();
-        assert_eq!(app.preferences.browser_scroll_wheel, BrowserScrollWheel::Automatic);
-        control(&mut app, &json!({"button":"cancel"})).unwrap();
         assert_eq!(app.preferences.browser_scroll_wheel, BrowserScrollWheel::AlwaysZoom);
+        control(&mut app, &json!({"button":"cancel"})).unwrap();
+        assert_eq!(app.preferences.browser_scroll_wheel, BrowserScrollWheel::Automatic);
         set(&mut app, &json!({"browser_scroll_wheel":"always_pan"})).unwrap();
         assert_eq!(app.preferences.browser_scroll_wheel, BrowserScrollWheel::AlwaysPan);
         set(&mut app, &json!({"browser_scroll_wheel":"automatic"})).unwrap();
@@ -6813,7 +6813,7 @@ mod tests {
         assert!(!h.app.preferences.zoom_stop_at_model, "stop-at-model zoom is off by default");
         scroll_to_and_click(&mut h, "prefs:zoom_stop_at_model");
         assert!(h.app.preferences.zoom_stop_at_model, "stop-at-model zoom is opt-in");
-        assert!(h.app.preferences.zoom_to_cursor, "the wheel preference is unchanged");
+        assert!(!h.app.preferences.zoom_to_cursor, "the wheel preference is unchanged");
     }
 
     #[test]
@@ -6836,13 +6836,13 @@ mod tests {
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.load_prefs(&app.prefs());
         assert!(other.preferences.zoom_stop_at_model && other.preferences.space_mouse_model_pivot);
-        assert!(other.preferences.zoom_to_cursor, "enabling model navigation leaves wheel zoom alone");
+        assert!(!other.preferences.zoom_to_cursor, "enabling model navigation leaves wheel zoom alone");
         control(&mut app, &json!({"button": "defaults"})).unwrap();
         assert!(!app.preferences.zoom_stop_at_model);
         assert!(app.preferences.space_mouse_model_pivot, "Navigation defaults leave 3D mouse settings alone");
         control(&mut app, &json!({"open":"3D mouse", "button":"defaults"})).unwrap();
         assert!(!app.preferences.space_mouse_model_pivot);
-        assert!(app.preferences.zoom_to_cursor, "Navigation defaults still anchor the wheel");
+        assert!(!app.preferences.zoom_to_cursor, "Navigation defaults leave the wheel aimed at the screen centre");
         control(&mut app, &json!({"button": "cancel"})).unwrap();
         assert!(app.preferences.zoom_stop_at_model && app.preferences.space_mouse_model_pivot, "Cancel restores the last Apply");
     }
@@ -14461,12 +14461,12 @@ mod tests {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         control(&mut app, &json!({"open": "general"})).unwrap();
         assert!(app.prefs_window.shell.open && app.prefs_window.shell.section == 0);
-        control(&mut app, &json!({"theme": "light", "ui_scale": 1.25, "zoom_to_cursor": false})).unwrap();
+        control(&mut app, &json!({"theme": "light", "ui_scale": 1.25, "zoom_to_cursor": true})).unwrap();
         assert!(!app.ui.dark, "light applies at once");
         app.keymap.custom.insert("solid.extrude".into(), vec!["Shift+E".into()]);
         let v = control(&mut app, &json!({"button": "cancel"})).unwrap();
         assert_eq!(v["dialog"], serde_json::Value::Null);
-        assert!(app.ui.dark && app.preferences.theme == "dark" && app.preferences.ui_scale == 1.0 && app.preferences.zoom_to_cursor);
+        assert!(app.ui.dark && app.preferences.theme == "dark" && app.preferences.ui_scale == 1.0 && !app.preferences.zoom_to_cursor);
         assert!(app.keymap.custom.is_empty(), "a rebinding made while the dialog was open is undone too");
 
         control(&mut app, &json!({"open": "Navigation", "nav": "alias", "look_at_anim": false})).unwrap();
@@ -14520,19 +14520,19 @@ mod tests {
         assert_eq!(v["apply_enabled"], false, "nothing changed yet");
         assert_eq!(draw(&mut app, vec![]), Some(0.0), "just opened: Apply is disabled");
 
-        let v = control(&mut app, &json!({"zoom_to_cursor": false})).unwrap();
+        let v = control(&mut app, &json!({"zoom_to_cursor": true})).unwrap();
         assert_eq!(v["apply_enabled"], true);
         assert_eq!(draw(&mut app, vec![]), Some(1.0), "after a change: Apply is enabled");
-        let v = control(&mut app, &json!({"zoom_to_cursor": true})).unwrap();
+        let v = control(&mut app, &json!({"zoom_to_cursor": false})).unwrap();
         assert_eq!(v["apply_enabled"], false, "a change put back by hand leaves nothing to apply");
-        control(&mut app, &json!({"zoom_to_cursor": false})).unwrap();
+        control(&mut app, &json!({"zoom_to_cursor": true})).unwrap();
 
         // Clicking Apply keeps the change and leaves nothing to apply.
         draw(&mut app, vec![]);
         let apply = crate::scenario::handle_at("dialog:apply").unwrap();
         draw(&mut app, crate::test_support::pointer(apply, true));
         draw(&mut app, crate::test_support::pointer(apply, false));
-        assert!(app.prefs_window.shell.open && !app.preferences.zoom_to_cursor, "Apply keeps the dialog and the change");
+        assert!(app.prefs_window.shell.open && app.preferences.zoom_to_cursor, "Apply keeps the dialog and the change");
         assert_eq!(draw(&mut app, vec![]), Some(0.0), "after Apply: Apply is disabled");
         // A disabled Apply does nothing when clicked.
         draw(&mut app, crate::test_support::pointer(apply, true));

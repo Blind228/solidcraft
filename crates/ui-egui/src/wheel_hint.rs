@@ -407,11 +407,15 @@ mod tests {
     #[test]
     fn the_notice_asks_once_then_zoom_or_dismiss_is_saved() {
         let samples: Vec<WheelSample> = (0..6).map(|i| step(f64::from(i) * 0.016, 3.0)).collect();
-        // Outside the viewport nothing is judged.
+        // Outside the viewport nothing is judged. Always zoom (this fork's default) is not asked about.
         let (mut app, ctx) = new_app();
-        frame(&ctx, Some(egui::pos2(900.0, 100.0)), 0.0, |ctx| feed(&mut app, ctx, &samples));
+        assert_eq!(app.preferences.browser_scroll_wheel, BrowserScrollWheel::AlwaysZoom);
+        frame(&ctx, Some(egui::pos2(100.0, 100.0)), 0.0, |ctx| feed(&mut app, ctx, &samples));
+        assert!(!pending(&app), "Always zoom is not asked about");
+        app.preferences.browser_scroll_wheel = BrowserScrollWheel::Automatic;
+        frame(&ctx, Some(egui::pos2(900.0, 100.0)), 0.05, |ctx| feed(&mut app, ctx, &samples));
         assert!(!pending(&app));
-        // Over it, a steady wheel makes the notice due, with the default still two-finger pan.
+        // Over it, a steady wheel makes the notice due, while the choice is still Automatic.
         frame(&ctx, Some(egui::pos2(100.0, 100.0)), 0.1, |ctx| feed(&mut app, ctx, &samples));
         assert!(pending(&app));
         assert_eq!(app.preferences.browser_scroll_wheel, BrowserScrollWheel::Automatic);
@@ -426,6 +430,7 @@ mod tests {
         assert!(!pending(&app), "Always zoom is not asked about");
         // Dismiss: saved, the choice stays Automatic, and a steady wheel never asks again.
         let (mut app, ctx) = new_app();
+        app.preferences.browser_scroll_wheel = BrowserScrollWheel::Automatic;
         frame(&ctx, Some(egui::pos2(100.0, 100.0)), 0.1, |ctx| feed(&mut app, ctx, &samples));
         act(&mut app, Action::Dismiss);
         assert!(app.preferences.browser_wheel_hint_dismissed);
@@ -436,6 +441,7 @@ mod tests {
         assert!(restored.browser_wheel_hint_dismissed, "it is saved with the settings");
         // Without an answer it times out for this run only.
         let (mut app, ctx) = new_app();
+        app.preferences.browser_scroll_wheel = BrowserScrollWheel::Automatic;
         frame(&ctx, Some(egui::pos2(100.0, 100.0)), 0.1, |ctx| feed(&mut app, ctx, &samples));
         frame(&ctx, None, 1.0, |ctx| assert!(due(&mut app, ctx).is_some()));
         frame(&ctx, None, 1.0 + SHOW_SECONDS, |ctx| assert!(due(&mut app, ctx).is_none()));
